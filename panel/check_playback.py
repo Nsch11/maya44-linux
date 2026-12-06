@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from playback_backend import PlaybackBackend, policy as device_policy, read_hardware
+from playback_backend import PlaybackBackend, alsa_props, graph_policy, policy as device_policy, read_hardware
 from card_discovery import MayaDevice
 DEVICE = MayaDevice('MAYA44e', 'MAYA44e', 2, '0000:05:00.0')
 SINK, STEREO_SINKS, CARD = DEVICE.node_name(), DEVICE.stereo_sinks, DEVICE.pulse_card
@@ -16,14 +16,17 @@ def policy(settings):
 
 class FakePipeWire(PlaybackBackend):
     def __init__(self, path, *, device=DEVICE):
-        super().__init__(path, device=device)
+        super().__init__(path, device=device, graph_path=path.with_name('90-maya44e-panel-graph.conf'))
         self.commands = []
         self.live = {'rate': 0, 'period': 256, 'periods': 2, 'irq': True}
+        self.capture = None
+        self.graph = {'rate': 0, 'quantum': 256}
         self.active = True
         self.node_state = 'running'
         self.serial = 123
         self.fail_set_once = False
         self.fail_resume_once = False
+        self.fail_graph_once = False
         self.actual_mismatch_once = False
         self.parking = None
         self.stream_sink = 400
@@ -38,16 +41,18 @@ class FakePipeWire(PlaybackBackend):
         return [{'index': 200, 'sink': self.stream_sink}, {'index': 201, 'sink': 999}]
 
     def _capture_node(self):
-        return None
+        if self.capture is not None:
+            return self._fake_node(35, self.capture)
 
     def _capture_busy(self):
         return False
 
     def _node(self):
-        names = {'rate': 'audio.rate', 'period': 'api.alsa.period-size', 'periods': 'api.alsa.period-num',
-                 'irq': 'api.alsa.disable-tsched'}
-        params = [v for key, value in self.live.items() for v in (names[key], value)]
-        return {'id': 34, 'info': {'state': self.node_state,
+        return self._fake_node(34, self.live)
+
+    def _fake_node(self, node_id, settings):
+        params = [v for item in alsa_props(settings).items() for v in item]
+        return {'id': node_id, 'info': {'state': self.node_state,
                 'props': {'object.serial': self.serial, 'node.name': self.sink},
                 'params': {'Props': [{'params': params}]}}}
 
@@ -56,14 +61,23 @@ class FakePipeWire(PlaybackBackend):
         if self.unstable and self.active and period == 64:
             self.starts += 2
         if self.active and self.actual_mismatch_once and period != 256:
-            self.actual_mismatch_once = False
             period = 512
         return {'active': self.active, 'rate': self.live['rate'] or 48000,
                 'period': period, 'buffer': period * self.live['periods'], 'starts': self.starts}
 
     def _run(self, *args):
+        if args == ('pw-metadata', '-n', 'settings'):
+            return '\n'.join(f"update: id:0 key:'clock.force-{key}' value:'{value}' type:''"
+                              for key, value in self.graph.items())
         self.commands.append(args)
-        if args[:2] == ('pactl', 'load-module'):
+        if args[:4] == ('pw-metadata', '-n', 'settings', '0'):
+            assert not self.active, 'Must stop PCM before changing the graph'
+            key = args[4].removeprefix('clock.force-')
+            if self.fail_graph_once and key == 'quantum':
+                self.fail_graph_once = False
+                raise RuntimeError('Graph change rejected')
+            self.graph[key] = int(args[5])
+        elif args[:2] == ('pactl', 'load-module'):
             self.parking = args[3].split('=', 1)[1]
             return '33'
         elif args[:2] == ('pactl', 'move-sink-input'):
@@ -92,14 +106,18 @@ class FakePipeWire(PlaybackBackend):
             self.node_state = 'suspended'
         elif args[:2] == ('pw-cli', 'set-param'):
             assert not self.active, 'Must stop PCM before changing rate/buffer'
-            assert args[2:4] == ('34', 'Props')
+            assert args[2] in ('34', '35') and args[3] == 'Props'
             if self.fail_set_once:
                 self.fail_set_once = False
                 raise RuntimeError('Write rejected')
             flat = json.loads(args[4])['params']
             values = dict(zip(flat[::2], flat[1::2]))
-            self.live = {'rate': values['audio.rate'], 'period': values['api.alsa.period-size'],
-                         'periods': values['api.alsa.period-num'], 'irq': values['api.alsa.disable-tsched']}
+            settings = {'rate': values['audio.rate'], 'period': values['api.alsa.period-size'],
+                        'periods': values['api.alsa.period-num'], 'irq': values['api.alsa.disable-tsched']}
+            if args[2] == '34':
+                self.live = settings
+            else:
+                self.capture = settings
         else:
             raise AssertionError(args)
         return ''
@@ -161,12 +179,12 @@ class PlaybackChecks(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def hardware_fixture(self, raw, header='experimental playback-only 48000 Hz S32_LE 4 channels'):
+    def hardware_fixture(self, raw, header='experimental playback-only 48000 Hz S32_LE 4 channels',
+                         diagnostics='starts=7 fault=0 ack_errors=0 reset_timeouts=0 codec_timeouts=0'):
         hw = Path(self.temp.name) / 'hw_params'
         status = Path(self.temp.name) / 'status'
         hw.write_text(raw)
-        status.write_text(header + '\nperiod_frames=256 buffer_frames=512 periods=2\n'
-                          'starts=7 fault=0 ack_errors=0 reset_timeouts=0 codec_timeouts=0\n')
+        status.write_text(header + '\nperiod_frames=256 buffer_frames=512 periods=2\n' + diagnostics + '\n')
         return read_hardware(DEVICE, hw=hw, status_path=status)
 
     def test_active_capture_blocks_clock_change_before_any_mutation(self):
@@ -206,6 +224,17 @@ class PlaybackChecks(unittest.TestCase):
         self.assertEqual(state['dac_bits'], 24)
         self.assertEqual(state['dac_bits_source'], 'driver-contract')
 
+    def test_native_dma_driver_without_ack_errors_reports_current_mode(self):
+        state = self.hardware_fixture(
+            'format: S32_LE\nrate: 96000 (96000/1)\nperiod_size: 512\nbuffer_size: 1024\n',
+            'experimental analog-duplex 96000 Hz S32_LE 4 channels',
+            diagnostics='starts=7 fault=0 reset_timeouts=0 codec_timeouts=0')
+        self.assertTrue(state['active'])
+        self.assertEqual((state['rate'], state['period'], state['buffer']), (96000, 512, 1024))
+        self.assertEqual(state['valid_bits'], 24)
+        self.assertEqual(state['starts'], 7)
+        self.assertNotIn('ack_errors', state)
+
     def test_incomplete_pcm_format_is_not_reported_as_current(self):
         for raw in ('rate: 48000\nperiod_size: 256\nbuffer_size: 512\n',
                     'format: S32_LE changing\nrate: 48000\nperiod_size: 256\nbuffer_size: 512\n'):
@@ -226,6 +255,7 @@ class PlaybackChecks(unittest.TestCase):
         state = self.backend.read()
         self.assertEqual(state['saved'], {'rate': 0, 'period': 256})
         self.assertFalse(self.path.exists())
+        self.assertFalse(self.backend.graph_path.exists())
         self.assertEqual(self.backend.commands, [])
 
     def test_active_switch_targets_only_maya_and_persists(self):
@@ -236,17 +266,59 @@ class PlaybackChecks(unittest.TestCase):
         self.assertEqual(result['hardware']['rate'], 44100)
         self.assertEqual(result['hardware']['buffer'], 256)
         self.assertEqual(json.loads(self.path.read_text()), policy(chosen))
+        self.assertEqual(json.loads(self.backend.graph_path.read_text()),
+                         graph_policy({'rate': 44100, 'quantum': 128}))
         self.assertEqual(PlaybackBackend(self.path, device=DEVICE)._saved(), chosen)
         self.assertEqual([c[:2] for c in self.backend.commands],
                          [('pactl', 'load-module'), ('pactl', 'move-sink-input'),
-                          ('pw-cli', 'send-command'), ('pw-cli', 'set-param'),
+                          ('pw-cli', 'send-command'), ('pw-metadata', '-n'), ('pw-metadata', '-n'),
+                          ('pw-cli', 'set-param'),
                           ('pactl', 'move-sink-input'), ('pactl', 'unload-module')])
         self.assertIsNone(self.backend.parking)
         self.assertEqual(self.backend.stream_sink, 400)
 
     def test_unchanged_mode_does_not_interrupt(self):
+        self.backend.live['rate'] = 48000
+        self.backend.graph['rate'] = 48000
         self.backend.apply({'rate': 0, 'period': 256})
         self.assertEqual(self.backend.commands, [])
+
+    def test_graph_and_capture_follow_rate_and_period_across_modes(self):
+        backend = FakeStereoPipeWire(self.path)
+        backend.capture = dict(backend.live)
+        for rate in (44100, 48000, 88200, 96000, 0):
+            for period in (64, 128, 256, 512, 1024):
+                with self.subTest(rate=rate, period=period):
+                    state = backend.apply({'rate': rate, 'period': period})
+                    timer = rate in (88200, 96000)
+                    self.assertTrue(state['synchronized'])
+                    actual_rate = rate or 48000
+                    self.assertEqual(state['graph'], {'rate': actual_rate, 'quantum': period})
+                    self.assertEqual(state['capture'], {'rate': actual_rate, 'periods': 2,
+                                                         'period': period * (2 if timer else 1),
+                                                         'irq': not timer})
+                    self.assertEqual(state['live']['period'], period)
+
+    def test_partial_graph_failure_restores_old_rate_and_routes(self):
+        backend = FakeStereoPipeWire(self.path)
+        backend.fail_graph_once = True
+        with self.assertRaisesRegex(RuntimeError, 'Graph change rejected'):
+            backend.apply({'rate': 96000, 'period': 512})
+        self.assertEqual(backend.graph, {'rate': 0, 'quantum': 256})
+        self.assertEqual(backend.routes, {200: 410, 202: 420, 201: 999})
+        self.assertFalse(self.path.exists())
+
+    def test_save_failure_restores_capture_and_graph_even_with_unchanged_output(self):
+        backend = FakeStereoPipeWire(self.path)
+        backend.live = {'rate': 96000, 'period': 512, 'periods': 2, 'irq': True}
+        previous = dict(backend.live)
+        backend.capture = previous
+        with patch.object(backend, '_save', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                backend.apply({'rate': 96000, 'period': 512})
+        self.assertEqual(backend.live, previous)
+        self.assertEqual(backend.capture, previous)
+        self.assertEqual(backend.graph, {'rate': 0, 'quantum': 256})
 
     def test_both_stereo_pairs_return_to_their_own_endpoint(self):
         backend = FakeStereoPipeWire(self.path)
@@ -288,7 +360,7 @@ class PlaybackChecks(unittest.TestCase):
         with patch('playback_backend.time.sleep'):
             result = self.backend.apply({'rate': 96000, 'period': 64})
         self.assertFalse(result['hardware']['active'])
-        self.assertEqual(len(self.backend.commands), 1)
+        self.assertEqual(len(self.backend.commands), 3)
 
     def test_failure_restores_live_and_keeps_saved_config(self):
         self.backend.apply({'rate': 0, 'period': 256})
@@ -296,7 +368,7 @@ class PlaybackChecks(unittest.TestCase):
         self.backend.fail_set_once = True
         with self.assertRaisesRegex(RuntimeError, 'Write rejected'):
             self.backend.apply({'rate': 88200, 'period': 512})
-        self.assertEqual(self.backend.live, {'rate': 0, 'period': 256, 'periods': 2, 'irq': True})
+        self.assertEqual(self.backend.live, {'rate': 48000, 'period': 256, 'periods': 2, 'irq': True})
         self.assertTrue(self.backend.active)
         self.assertEqual(self.path.read_bytes(), original)
 
@@ -307,6 +379,25 @@ class PlaybackChecks(unittest.TestCase):
         self.assertEqual(self.backend.live, {'rate': 0, 'period': 256, 'periods': 2, 'irq': True})
         self.assertTrue(self.backend.active)
         self.assertFalse(self.path.exists())
+
+    def test_graph_startup_file_rolls_back_if_card_policy_cannot_be_saved(self):
+        backend = self.backend
+        backend.apply({'rate': 48000, 'period': 512})
+        previous_graph = backend.graph_path.read_text()
+        previous_card = self.path.read_text()
+        write_config = backend._write_config
+
+        def fail_card_write(path, contents):
+            if path == self.path:
+                raise OSError('disk full')
+            write_config(path, contents)
+
+        with patch.object(backend, '_write_config', side_effect=fail_card_write):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                backend.apply({'rate': 96000, 'period': 256})
+        self.assertEqual(backend.graph, {'rate': 48000, 'quantum': 512})
+        self.assertEqual(backend.graph_path.read_text(), previous_graph)
+        self.assertEqual(self.path.read_text(), previous_card)
 
     def test_actual_pcm_mismatch_is_not_reported_as_success(self):
         self.backend.actual_mismatch_once = True

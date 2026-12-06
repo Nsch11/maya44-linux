@@ -424,7 +424,7 @@ class PlaybackBox(Card):
         self.changed()
 
     def changed(self):
-        rate = self.rate.currentData() or (self.state['hardware']['rate'] if self.state else 48000)
+        rate = self.rate.currentData() or (self.state.get('default_rate', 48000) if self.state else 48000)
         period = self.period.currentData()
         localize(self.delay, 'setText', lambda period=period, rate=rate:
                  translate('Panel', 'At {rate} kHz: period {period_ms} ms · full buffer {buffer_ms} ms').format(
@@ -438,7 +438,7 @@ class PlaybackBox(Card):
         self.period.setEnabled(on)
         dirty = self.state is not None and (
             self.selection() != self.state['saved'] or
-            {**self.selection(), 'periods': 2, 'irq': True} != self.state['live'])
+            not self.state['synchronized'])
         self.apply_button.setEnabled(on and dirty)
 
     def apply(self):
@@ -666,7 +666,7 @@ class MixerWindow(QMainWindow):
         self.worker.finished.connect(self.worker_finished)
         self.worker.playback_snapshot.connect(self.playback_box.update_state)
         self.worker.playback_snapshot.connect(self.update_playback_summary)
-        self.worker.playback_error.connect(self.playback_box.failed)
+        self.worker.playback_error.connect(self.playback_unavailable)
         self.worker.playback_finished.connect(self.playback_box.finished)
         self.meter_worker = MeterWorker(partial(PeakReader, card=self.device.control))
         self.meter_worker.readings.connect(self.received_peaks)
@@ -763,6 +763,11 @@ class MixerWindow(QMainWindow):
                  ('' if hw['active'] else translate('Panel', 'Idle · ')) +
                  translate('Panel', 'Configured DAC: {bits} bit\nALSA: {format} ({container}-bit container)\nSample rate and buffer').format(
                      bits=hw.get('dac_bits') or '—', format=hw.get('format') or '—', container=hw.get('container_bits') or '—'))
+
+    def playback_unavailable(self, detail):
+        self.playback_box.failed(detail)
+        localize(self.playback_summary, 'setText', lambda: translate('Panel', 'Device settings unavailable'))
+        localize(self.playback_summary, 'setToolTip', lambda: detail)
 
     def set_enabled(self, on):
         self.digital_box.setEnabled(on and 'spdif.output.enabled' in self.values)

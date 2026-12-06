@@ -12,11 +12,11 @@ translations, light and dark themes, live meters, and analog and S/PDIF controls
 | --- | --- | --- |
 | MAYA44e | `0e51:0001` | Tested on one card for analog playback, four-channel capture, duplex, MIX and suspend/resume |
 | MAYA44 XTe | `0e51:0002` | Experimental. Hardware testing pending |
-| MAYA44 eX | `0e51:0003` | Experimental. Hardware testing pending |
+| MAYA44 eX | `0e51:0003` | Experimental. Analog playback and panel period changes [reported on Debian 13](https://github.com/Nsch11/maya44-linux/pull/1) |
 
 The driver targets these three PCIe models, all with PCI device ID
-`19fe:7000`. Capture tests checked stream continuity with unconnected analog
-inputs. Testing with a known analog input signal is still pending.
+`19fe:7000`. MAYA44e capture tests covered stream continuity and voice from
+a connected microphone.
 
 From alpha.5, playback and capture use four-channel `S32_LE` with 24
 significant bits and share a sample clock. Direct ALSA clients can use
@@ -107,6 +107,13 @@ Run the mixer as your desktop user. Use `--tray` for a tray-only launch,
 For Plasma autostart, add the executable `panel/maya44e.py` from your
 checkout in System Settings → Autostart. It starts in the tray by default.
 The mixer uses the controls exposed by the experimental DKMS driver.
+
+In the playback settings, **Apply** coordinates the card rate and period with
+the rate and quantum of the PipeWire session. **Auto** uses the configured
+PipeWire default rate. For 88.2 and 96 kHz, the capture node uses timer-based
+scheduling while playback uses interrupts. The panel saves the card policy
+for WirePlumber and the graph settings for PipeWire startup, so the selected
+graph mode is restored even with the mixer closed.
 
 ## Optional stereo outputs for PipeWire
 

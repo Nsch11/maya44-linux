@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Per-device PipeWire settings. Reads never change the card or saved policy."""
+"""ALSA card and PipeWire graph settings. Reads never change either."""
 from i18n import translate
 from card_discovery import select_device
 
@@ -30,7 +30,52 @@ def validate_settings(settings):
     return dict(settings)
 
 
-def policy(settings, device=None, *, legacy=False):
+def playback_settings(settings):
+    return {**settings, 'periods': 2, 'irq': True}
+
+
+def capture_settings(settings):
+    if settings['rate'] in (88200, 96000):
+        # PipeWire halves the requested period for timer-driven BATCH capture.
+        return {**settings, 'period': settings['period'] * 2, 'periods': 2, 'irq': False}
+    return playback_settings(settings)
+
+
+def graph_settings(settings):
+    return {'rate': settings['rate'], 'quantum': settings['period']}
+
+
+def graph_policy(settings):
+    # PipeWire 1.6 does not read clock.force-* from context.properties.
+    # Set its own settings metadata when the daemon starts.
+    return {'context.exec': [{
+        'path': '/usr/bin/pw-metadata',
+        'args': list(graph_command(key, settings[key])[1:]),
+    } for key in ('rate', 'quantum')]}
+
+
+def graph_command(key, value):
+    return ('pw-metadata', '-n', 'settings', '0', 'clock.force-' + key, str(value))
+
+
+def config_text(contents):
+    return json.dumps(contents, ensure_ascii=False, indent=2) + '\n'
+
+
+def effective_settings(settings, default_rate):
+    return {**settings, 'rate': settings['rate'] or default_rate}
+
+
+def alsa_props(settings):
+    return {
+        'audio.rate': settings['rate'],
+        'api.alsa.period-size': settings['period'],
+        'api.alsa.period-num': settings['periods'],
+        'api.alsa.disable-tsched': settings['irq'],
+    }
+
+
+def policy(settings, device=None, *, legacy=False, default_rate=0):
     device = device or select_device()
     matches = ([{'node.name': '~alsa_output.pci-' + device.pci.replace(':', '_') + '.*'},
                 {'node.name': '~alsa_input.pci-' + device.pci.replace(':', '_') + '.*'}]
@@ -38,16 +83,19 @@ def policy(settings, device=None, *, legacy=False):
                    {'alsa.id': device.card_id, 'node.name': '~alsa_output.*'},
                    {'alsa.id': device.card_id, 'node.name': '~alsa_input.*'}])
     settings = validate_settings(settings)
-    return {'monitor.alsa.rules': [{
+    playback = playback_settings(settings)
+    capture = capture_settings(effective_settings(settings, default_rate))
+    capture['rate'] = settings['rate']
+    rules = [{
         'matches': matches,
-        'actions': {'update-props': {
-            'audio.rate': settings['rate'],
-            'api.alsa.period-size': settings['period'],
-            'api.alsa.period-num': 2,
-            # Keep the graph rate/quantum aligned with the two-period PCM ring.
-            'api.alsa.disable-tsched': True,
-        }},
-    }]}
+        'actions': {'update-props': alsa_props(playback)},
+    }]
+    if capture != playback:
+        rules.append({
+            'matches': matches[1:],
+            'actions': {'update-props': alsa_props(capture)},
+        })
+    return {'monitor.alsa.rules': rules}
 
 
 def node_settings(node):
@@ -77,8 +125,12 @@ def read_hardware(device=None, *, hw=None, status_path=None):
     # contract, not a live codec-register readback or 32 valid DMA bits.
     result['dac_bits'] = 24 if last[2] == 'S32_LE' and int(last[3]) == 4 else None
     result['dac_bits_source'] = 'driver-contract' if result['dac_bits'] else None
+    # Diagnostic counters vary between driver versions. The native DMA
+    # implementation, for example, no longer reports ack_errors.
     for name in ('starts', 'fault', 'ack_errors', 'reset_timeouts', 'codec_timeouts'):
-        result[name] = int(re.search(rf'\b{name}=(\d+)', status)[1])
+        match = re.search(rf'\b{name}=(\d+)', status)
+        if match:
+            result[name] = int(match[1])
     if result['active']:
         pcm_format = re.search(r'^format:\s+([A-Z0-9_]+)\s*$', raw, re.M)
         if not pcm_format:
@@ -97,14 +149,16 @@ def read_hardware(device=None, *, hw=None, status_path=None):
 
 
 class PlaybackBackend:
-    def __init__(self, config_path=None, *, device=None):
+    def __init__(self, config_path=None, *, device=None, graph_path=None):
         self.device = device or select_device()
         self.sink = self.device.node_name()
         self.stereo_sinks = self.device.stereo_sinks
         self.card = self.device.pulse_card
+        config_home = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
         self.config_path = Path(config_path) if config_path is not None else (
-            Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') /
-            f'wireplumber/wireplumber.conf.d/52-{self.device.stem}-panel.conf')
+            config_home / f'wireplumber/wireplumber.conf.d/52-{self.device.stem}-panel.conf')
+        self.graph_path = Path(graph_path) if graph_path is not None else (
+            config_home / 'pipewire/pipewire.conf.d/90-maya44e-panel-graph.conf')
 
     def _run(self, *args):
         result = subprocess.run(args, capture_output=True, text=True, timeout=5,
@@ -159,11 +213,15 @@ class PlaybackBackend:
         props = content['monitor.alsa.rules'][0]['actions']['update-props']
         settings = validate_settings({'rate': props['audio.rate'],
                                       'period': props['api.alsa.period-size']})
+        if content == policy(settings, self.device) or (
+                not settings['rate'] and content == policy(settings, self.device, default_rate=96000)):
+            return settings
         variants = []
         for legacy in (False, True):
             for inputs in (False, True):
                 for irq in (False, True):
                     candidate = policy(settings, self.device, legacy=legacy)
+                    candidate['monitor.alsa.rules'] = candidate['monitor.alsa.rules'][:1]
                     if not inputs:
                         candidate['monitor.alsa.rules'][0]['matches'] = candidate['monitor.alsa.rules'][0]['matches'][:1]
                     if not irq:
@@ -173,29 +231,87 @@ class PlaybackBackend:
             raise RuntimeError(translate("Panel", 'The panel settings file was edited manually; automatic overwriting is disabled'))
         return settings
 
-    def _save(self, settings):
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix='.maya44e-', dir=self.config_path.parent)
+    @staticmethod
+    def _write_config(path, contents):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix='.maya44e-', dir=path.parent)
         try:
-            with os.fdopen(fd, 'w') as stream:
-                stream.write(json.dumps(policy(settings, self.device), ensure_ascii=False, indent=2) + '\n')
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(contents)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self.config_path)
+            os.replace(name, path)
         finally:
             if os.path.exists(name):
                 os.unlink(name)
 
+    def _saved_graph_text(self):
+        try:
+            return self.graph_path.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            return None
+
+    def _save(self, settings, graph):
+        previous = self._saved_graph_text()
+        desired = config_text(graph_policy(graph))
+        graph_changed = previous != desired
+        if graph_changed:
+            self._write_config(self.graph_path, desired)
+        try:
+            self._write_config(self.config_path, config_text(policy(settings, self.device, default_rate=graph['rate'])))
+        except Exception as error:
+            if graph_changed:
+                try:
+                    if previous is None:
+                        self.graph_path.unlink(missing_ok=True)
+                    else:
+                        self._write_config(self.graph_path, previous)
+                except OSError as rollback:
+                    raise RuntimeError(translate("Panel", '{error}. Could not restore the previous configuration: {rollback}').format(error=error, rollback=rollback)) from error
+            raise
+
     def read(self):
         node = self._node()
-        return {'saved': self._saved(), 'live': node_settings(node),
-                'hardware': self._hardware(), 'serial': node['info']['props']['object.serial']}
+        saved = self._saved()
+        capture_node = self._capture_node()
+        live = node_settings(node)
+        capture = node_settings(capture_node) if capture_node is not None else None
+        graph, default_rate = self._clock()
+        effective = effective_settings(saved, default_rate)
+        desired_graph = graph_settings(effective)
+        # A node restored from the saved Auto rule can still advertise rate 0.
+        # Its effective rate is already pinned by the restored graph.
+        live_mode = effective_settings(live, default_rate) if not saved['rate'] else live
+        capture_mode = effective_settings(capture, default_rate) if not saved['rate'] and capture is not None else capture
+        synchronized = (live_mode == playback_settings(effective) and graph == desired_graph
+                        and self._saved_graph_text() == config_text(graph_policy(desired_graph))
+                        and (capture_mode is None or capture_mode == capture_settings(effective)))
+        return {'saved': saved, 'live': live, 'capture': capture, 'graph': graph,
+                'default_rate': default_rate, 'synchronized': synchronized, 'hardware': self._hardware(),
+                'serial': node['info']['props']['object.serial']}
+
+    def _clock(self):
+        metadata = self._run('pw-metadata', '-n', 'settings')
+        values = {key: int(value) for key, value in
+                  re.findall(r"key:'clock\.(rate|force-rate|force-quantum)' value:'(\d+)'", metadata)}
+        default_rate = values.get('rate', 48000)
+        if default_rate not in RATES[1:]:
+            default_rate = 48000
+        return {key: values.get('force-' + key, 0) for key in ('rate', 'quantum')}, default_rate
+
+    def _graph(self):
+        return self._clock()[0]
+
+    def _set_graph(self, settings):
+        current = self._graph()
+        for key, value in settings.items():
+            if current[key] != value:
+                self._run(*graph_command(key, value))
+        if self._graph() != settings:
+            raise RuntimeError(translate("Panel", 'PipeWire did not confirm the selected settings'))
 
     def _set(self, node, settings):
-        params = ['audio.rate', settings['rate'],
-                  'api.alsa.period-size', settings['period'],
-                  'api.alsa.period-num', settings['periods'],
-                  'api.alsa.disable-tsched', settings['irq']]
+        params = [field for item in alsa_props(settings).items() for field in item]
         self._run('pw-cli', 'set-param', str(node['id']), 'Props', json.dumps({'params': params}))
 
     def _pulse(self, kind):
@@ -244,7 +360,7 @@ class PlaybackBackend:
         if errors:
             raise RuntimeError(translate("Panel", 'Could not restore the stream to MAYA44e: ').replace('MAYA44e', self.device.model) + '; '.join(errors))
 
-    def _change_stereo(self, settings):
+    def _change_stereo(self, settings, capture, graph):
         # Connected loopback ports prevent the ALSA parent from closing even
         # after Suspend. Recreate only this card's profile while its clients
         # wait on a silent sink; endpoint names and per-app targets stay stable.
@@ -255,14 +371,16 @@ class PlaybackBackend:
             parking = self._park_streams()
             self._run('pactl', 'set-card-profile', self.card, 'off')
             profile_off = True
+            self._set_graph(graph)
             self._run('pactl', 'set-card-profile', self.card, profile)
             profile_off = False
             deadline = time.monotonic() + 3
             while True:
                 try:
                     node = self._node()
+                    capture_node = self._capture_node() if capture is not None else None
                     names = {s['name'] for s in self._pulse('sinks')}
-                    if set(self.stereo_sinks) <= names:
+                    if set(self.stereo_sinks) <= names and (capture is None or capture_node is not None):
                         break
                 except RuntimeError:
                     pass
@@ -270,10 +388,9 @@ class PlaybackBackend:
                     raise RuntimeError(translate("Panel", 'MAYA44e output is unavailable in PipeWire').replace('MAYA44e', self.device.model))
                 time.sleep(.05)
             self._set(node, settings)
-            capture_node = self._capture_node()
             if capture_node is not None:
-                self._set(capture_node, settings)
-            if node_settings(self._node()) != settings:
+                self._set(capture_node, capture)
+            if not self._nodes_match(settings, capture):
                 raise RuntimeError(translate("Panel", 'PipeWire did not confirm the selected settings'))
         finally:
             try:
@@ -283,7 +400,15 @@ class PlaybackBackend:
                 self._restore_streams(parking)
         self._verify_hardware(settings, parking)
 
-    def _change(self, settings):
+    def _nodes_match(self, settings, capture):
+        if node_settings(self._node()) != settings:
+            return False
+        if capture is None:
+            return True
+        capture_node = self._capture_node()
+        return capture_node is not None and node_settings(capture_node) == capture
+
+    def _change(self, settings, capture, graph):
         if self._capture_busy():
             raise RuntimeError(translate('Panel', 'Stop recording before changing the shared sample rate or buffer'))
         capture_node = self._capture_node()
@@ -291,7 +416,7 @@ class PlaybackBackend:
         if any(s['name'] in self.stereo_sinks for s in self._pulse('sinks')):
             if self._hardware()['active'] and node['info']['state'] == 'suspended':
                 raise RuntimeError(translate("Panel", 'The device is in use directly through ALSA. Stop that application'))
-            return self._change_stereo(settings)
+            return self._change_stereo(settings, capture, graph)
         serial = node['info']['props']['object.serial']
         hardware = self._hardware()
         parking = None
@@ -315,14 +440,15 @@ class PlaybackBackend:
             node = self._node()
             if node['info']['props']['object.serial'] != serial:
                 raise RuntimeError(translate("Panel", 'The device output was recreated; try applying again'))
+            self._set_graph(graph)
             self._set(node, settings)
-            if capture_node is not None:
-                self._set(capture_node, settings)
+            if capture is not None and capture_node is not None:
+                self._set(capture_node, capture)
             for _ in range(20):
                 current = self._node()
                 if current['info']['props']['object.serial'] != serial:
                     raise RuntimeError(translate("Panel", 'The device disconnected while applying settings'))
-                if node_settings(current) == settings:
+                if self._nodes_match(settings, capture):
                     break
                 time.sleep(.05)
             else:
@@ -335,13 +461,14 @@ class PlaybackBackend:
         # If playback resumes, require the real PCM to match, not just the request.
         for _ in range(20 if parking else 1):
             current = self._hardware()
-            if current['active']:
-                if (current['period'] != settings['period'] or
-                        current['buffer'] != settings['period'] * settings['periods'] or
-                        (settings['rate'] and current['rate'] != settings['rate'])):
-                    raise RuntimeError(translate("Panel", 'The actual device configuration does not match the selection'))
+            if (current['active'] and current['period'] == settings['period']
+                    and current['buffer'] == settings['period'] * settings['periods']
+                    and (not settings['rate'] or current['rate'] == settings['rate'])):
                 break
             time.sleep(.1)
+        else:
+            if current['active']:
+                raise RuntimeError(translate("Panel", 'The actual device configuration does not match the selection'))
         if parking and current['active']:
             # Matching hw_params alone misses a stream repeatedly recovering XRUNs.
             initial_starts = current.get('starts', 0)
@@ -356,24 +483,28 @@ class PlaybackBackend:
     def apply(self, settings):
         settings = validate_settings(settings)
         before = self.read()  # Also validates our existing file before any mutation.
-        requested = {**settings, 'periods': 2, 'irq': True}
+        effective = effective_settings(settings, before['default_rate'])
+        requested = playback_settings(effective)
+        capture = capture_settings(effective) if before['capture'] is not None else None
+        graph = graph_settings(effective)
         hw = before['hardware']
-        capture_node = self._capture_node()
-        capture_changed = capture_node is not None and node_settings(capture_node) != requested
-        changed = capture_changed or requested != before['live'] or (hw['active'] and (
+        changed = (capture != before['capture'] or graph != before['graph']
+                   or requested != before['live'] or (hw['active'] and (
             hw['period'] != requested['period'] or hw['buffer'] != requested['period'] * 2 or
-            (requested['rate'] and hw['rate'] != requested['rate'])))
+            (requested['rate'] and hw['rate'] != requested['rate']))))
         try:
             if changed:
-                self._change(requested)
-            self._save(settings)
+                self._change(requested, capture, graph)
+                if self._graph() != graph:
+                    raise RuntimeError(translate("Panel", 'PipeWire did not confirm the selected settings'))
+            self._save(settings, graph)
         except Exception as error:
             if changed:
                 try:
                     # A failure before writing parameters does not need another
                     # interruption. Otherwise restore exactly the preceding request.
-                    if node_settings(self._node()) != before['live']:
-                        self._change(before['live'])
+                    if not self._nodes_match(before['live'], before['capture']) or self._graph() != before['graph']:
+                        self._change(before['live'], before['capture'], before['graph'])
                 except Exception as rollback:
                     raise RuntimeError(translate("Panel", '{error}. Could not restore the previous configuration: {rollback}').format(error=error, rollback=rollback)) from error
             raise
@@ -386,6 +517,7 @@ class DemoPlaybackBackend:
 
     def read(self):
         return {'saved': dict(self.saved), 'live': {**self.saved, 'periods': 2, 'irq': True},
+                'synchronized': True,
                 'hardware': {'active': True, 'rate': self.saved['rate'] or 48000,
                              'period': self.saved['period'], 'buffer': self.saved['period'] * 2,
                              'format': 'S32_LE', 'format_source': 'demo', 'container_bits': 32,
