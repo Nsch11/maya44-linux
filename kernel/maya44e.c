@@ -2527,7 +2527,7 @@ static int maya_probe(struct pci_dev *pci, const struct pci_device_id *id)
 		dev_err(&pci->dev, "controller initialization failed: %d\n", err);
 		goto fail;
 	}
-	err = snd_pcm_new(card, model->name, 0, 1, 1, &m->pcm);
+	err = snd_pcm_new(card, model->id, 0, 1, 1, &m->pcm);
 	if (err)
 		goto fail;
 	m->pcm->private_data = m;
