@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from card_discovery import MayaDevice, discover_cards, select_device
 from alsa_backend import AlsaBackend, ALL_CONTROLS
-from playback_backend import PlaybackBackend, policy
+from playback_backend import PlaybackBackend, graph_settings, policy
 
 
 class DiscoveryChecks(unittest.TestCase):
@@ -90,7 +90,8 @@ class DiscoveryChecks(unittest.TestCase):
 
     def test_pipewire_node_selection_excludes_other_cards_and_virtual_sinks(self):
         device = MayaDevice('MAYA44XTe', 'MAYA44 XTe', 8, '0000:09:08.0', 2)
-        backend = PlaybackBackend(self.root / 'policy.json', device=device)
+        backend = PlaybackBackend(self.root / 'policy.json', device=device,
+                                  graph_path=self.root / 'graph.conf')
         def node(index, profile='multichannel-output', stream='playback', name='actual-selected-pcm'):
             return {'info': {'props': {'api.alsa.pcm.card': index, 'node.name': name,
                                      'device.profile.name': profile, 'api.alsa.pcm.stream': stream,
@@ -114,7 +115,7 @@ class DiscoveryChecks(unittest.TestCase):
         data = policy(settings, device)
         self.assertEqual(data['monitor.alsa.rules'][0]['matches'][0]['alsa.id'], 'MAYA44XTe')
         self.assertNotIn('09_08', str(data))
-        backend._save(settings)
+        backend._save(settings, graph_settings(settings))
         self.assertEqual(backend._saved(), settings)
         self.assertEqual(json.loads(backend.config_path.read_text()), data)
         # A previous machine's/card's rule must never be silently overwritten.
