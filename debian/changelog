@@ -1,3 +1,12 @@
+maya44-linux (0.1.0~alpha.6-1) resolute; urgency=medium
+
+  * Register the model ID as the ALSA PCM ID for eX and XTe.
+  * Apply and restore the PipeWire graph rate and quantum with the PCM mode.
+  * Use timer-driven capture at 88.2 and 96 kHz.
+  * Read driver mode when optional diagnostic counters are absent.
+
+ -- Nordschamane <129519356+Nsch11@users.noreply.github.com>  Sun, 06 Dec 2026 20:00:11 +0800
+
 maya44-linux (0.1.0~alpha.5-1) resolute; urgency=medium
 
   * Map native stereo DMA rings and advertise BATCH for capture.
