@@ -41,8 +41,8 @@ were tested on both distributions.
   built for both kernels. Both stereo outputs and simultaneous capture and
   playback were tested on a physical MAYA44e running `7.0.0-44-generic`.
 - **Debian 13** with `6.12.118+deb13-amd64`. Both packages installed in a VM,
-  DKMS built the module, and the module loaded. The mixer opened in a Wayland
-  demo session without a physical card attached.
+  DKMS built the module, and the module loaded. The mixer opened in demo mode
+  on Wayland (Sway) and X11 (Xvfb) without a physical card attached.
 
 Download the matching driver and mixer `.deb` files into a fresh directory.
 Open a terminal there and install the headers for the running kernel first.
@@ -101,8 +101,9 @@ To compile the module without installing it, run `make -C kernel`.
 
 ## Run the mixer
 
-Run the mixer as your desktop user. If you installed the `.deb`, open
-**MAYA44 Mixer** from the application menu or run the installed command.
+Run the mixer as your desktop user. The launch commands are the same on
+Wayland and X11. If you installed the `.deb`, open **MAYA44 Mixer** from the
+application menu or run the installed command.
 
 ```sh
 maya44e-mixer --show
