@@ -543,6 +543,10 @@ License: GPL-3.0-or-later.</source>
             <translation>Файл настроек панели изменён вручную; автоматическая перезапись отключена</translation>
         </message>
         <message>
+            <source>The PipeWire settings file was edited manually</source>
+            <translation>Файл настроек PipeWire изменён вручную</translation>
+        </message>
+        <message>
             <location filename="../playback_backend.py" line="183" />
             <source>Could not create a temporary silent output</source>
             <translation>Не удалось создать временный беззвучный выход</translation>

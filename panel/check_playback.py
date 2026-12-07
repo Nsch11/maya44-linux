@@ -258,6 +258,40 @@ class PlaybackChecks(unittest.TestCase):
         self.assertFalse(self.backend.graph_path.exists())
         self.assertEqual(self.backend.commands, [])
 
+    def test_graph_apply_refuses_manual_config_without_changing_audio(self):
+        backend = self.backend
+        graph_path = backend.graph_path
+        graph_path.parent.mkdir(parents=True)
+        graph = graph_policy({'rate': 48000, 'quantum': 256})
+        rendered = json.dumps(graph)
+        for contents in (
+            json.dumps({**graph, 'context.properties': {'clock.power-of-two-quantum': False}}),
+            rendered.replace('{', '{"context.exec": [], ', 1),
+            '{ malformed',
+        ):
+            with self.subTest(contents=contents):
+                graph_path.write_text(contents)
+                self.assertFalse(backend.read()['synchronized'])
+                with self.assertRaisesRegex(RuntimeError, 'PipeWire settings file was edited manually'):
+                    backend.apply({'rate': 96000, 'period': 512})
+                self.assertEqual(graph_path.read_text(), contents)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(backend.commands, [])
+
+    def test_graph_apply_accepts_reformatted_config(self):
+        backend = self.backend
+        old = {'rate': 48000, 'period': 256}
+        backend.apply(old)
+        contents = json.dumps(graph_policy({'rate': 48000, 'quantum': 256})) + '\n'
+        backend.graph_path.write_text(contents)
+        self.assertTrue(backend.read()['synchronized'])
+        backend.apply(old)
+        self.assertEqual(backend.graph_path.read_text(), contents)
+
+        self.assertTrue(backend.apply({'rate': 96000, 'period': 512})['synchronized'])
+        self.assertEqual(json.loads(backend.graph_path.read_text()),
+                         graph_policy({'rate': 96000, 'quantum': 512}))
+
     def test_active_switch_targets_only_maya_and_persists(self):
         chosen = {'rate': 44100, 'period': 128}
         result = self.backend.apply(chosen)
@@ -398,6 +432,26 @@ class PlaybackChecks(unittest.TestCase):
         self.assertEqual(backend.graph, {'rate': 48000, 'quantum': 512})
         self.assertEqual(backend.graph_path.read_text(), previous_graph)
         self.assertEqual(self.path.read_text(), previous_card)
+
+    def test_graph_edit_during_apply_is_preserved_and_live_settings_roll_back(self):
+        backend = self.backend
+        previous = backend.apply({'rate': 48000, 'period': 512})
+        saved = self.path.read_text()
+        manual = '{"context.properties": {"clock.power-of-two-quantum": false}}\n'
+        change = backend._change
+
+        def change_and_edit(playback, capture, graph):
+            change(playback, capture, graph)
+            if graph['rate'] == 96000:
+                backend.graph_path.write_text(manual)
+
+        with patch.object(backend, '_change', side_effect=change_and_edit):
+            with self.assertRaisesRegex(RuntimeError, 'PipeWire settings file was edited manually'):
+                backend.apply({'rate': 96000, 'period': 256})
+        self.assertEqual(backend.graph_path.read_text(), manual)
+        self.assertEqual(self.path.read_text(), saved)
+        self.assertEqual(backend.graph, previous['graph'])
+        self.assertEqual(backend.live, previous['live'])
 
     def test_actual_pcm_mismatch_is_not_reported_as_success(self):
         self.backend.actual_mismatch_once = True

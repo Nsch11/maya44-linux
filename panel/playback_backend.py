@@ -62,6 +62,13 @@ def config_text(contents):
     return json.dumps(contents, ensure_ascii=False, indent=2) + '\n'
 
 
+def unique_config_keys(pairs):
+    contents = dict(pairs)
+    if len(contents) != len(pairs):
+        raise ValueError('Duplicate configuration key')
+    return contents
+
+
 def effective_settings(settings, default_rate):
     return {**settings, 'rate': settings['rate'] or default_rate}
 
@@ -245,27 +252,39 @@ class PlaybackBackend:
             if os.path.exists(name):
                 os.unlink(name)
 
-    def _saved_graph_text(self):
+    def _saved_graph(self, *, for_update=False):
         try:
-            return self.graph_path.read_text(encoding='utf-8')
+            with self.graph_path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
+                previous = stream.read()
         except FileNotFoundError:
-            return None
+            return None, None
+        try:
+            contents = json.loads(previous, object_pairs_hook=unique_config_keys)
+        except (ValueError, RecursionError):
+            contents = None
+        if for_update and not any(contents == graph_policy({'rate': rate, 'quantum': period})
+                                  for rate in RATES for period in PERIODS):
+            raise RuntimeError(translate("Panel", 'The PipeWire settings file was edited manually'))
+        return previous, contents
 
     def _save(self, settings, graph):
-        previous = self._saved_graph_text()
-        desired = config_text(graph_policy(graph))
-        graph_changed = previous != desired
+        previous, contents = self._saved_graph(for_update=True)
+        desired = graph_policy(graph)
+        graph_changed = contents != desired
+        desired_text = config_text(desired)
         if graph_changed:
-            self._write_config(self.graph_path, desired)
+            self._write_config(self.graph_path, desired_text)
         try:
             self._write_config(self.config_path, config_text(policy(settings, self.device, default_rate=graph['rate'])))
         except Exception as error:
             if graph_changed:
                 try:
-                    if previous is None:
-                        self.graph_path.unlink(missing_ok=True)
-                    else:
-                        self._write_config(self.graph_path, previous)
+                    current, _ = self._saved_graph()
+                    if current == desired_text:
+                        if previous is None:
+                            self.graph_path.unlink(missing_ok=True)
+                        else:
+                            self._write_config(self.graph_path, previous)
                 except OSError as rollback:
                     raise RuntimeError(translate("Panel", '{error}. Could not restore the previous configuration: {rollback}').format(error=error, rollback=rollback)) from error
             raise
@@ -279,12 +298,13 @@ class PlaybackBackend:
         graph, default_rate = self._clock()
         effective = effective_settings(saved, default_rate)
         desired_graph = graph_settings(effective)
+        _, saved_graph = self._saved_graph()
         # A node restored from the saved Auto rule can still advertise rate 0.
         # Its effective rate is already pinned by the restored graph.
         live_mode = effective_settings(live, default_rate) if not saved['rate'] else live
         capture_mode = effective_settings(capture, default_rate) if not saved['rate'] and capture is not None else capture
         synchronized = (live_mode == playback_settings(effective) and graph == desired_graph
-                        and self._saved_graph_text() == config_text(graph_policy(desired_graph))
+                        and saved_graph == graph_policy(desired_graph)
                         and (capture_mode is None or capture_mode == capture_settings(effective)))
         return {'saved': saved, 'live': live, 'capture': capture, 'graph': graph,
                 'default_rate': default_rate, 'synchronized': synchronized, 'hardware': self._hardware(),
@@ -482,7 +502,8 @@ class PlaybackBackend:
 
     def apply(self, settings):
         settings = validate_settings(settings)
-        before = self.read()  # Also validates our existing file before any mutation.
+        self._saved_graph(for_update=True)
+        before = self.read()  # Validates the existing WirePlumber file as well.
         effective = effective_settings(settings, before['default_rate'])
         requested = playback_settings(effective)
         capture = capture_settings(effective) if before['capture'] is not None else None
