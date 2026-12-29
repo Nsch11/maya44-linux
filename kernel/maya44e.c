@@ -2496,7 +2496,7 @@ static void maya_free(struct snd_card *card)
 static const struct maya_model maya_models[] = {
 	{ "MAYA44e", "MAYA44e", false },
 	{ "MAYA44XTe", "MAYA44 XTe", true },
-	{ "MAYA44eX", "MAYA44 eX", true },
+	{ "MAYA44eX", "MAYA44 eX", false },
 };
 
 static int maya_probe(struct pci_dev *pci, const struct pci_device_id *id)

@@ -13,7 +13,7 @@ and S/PDIF controls.
 | --- | --- | --- |
 | MAYA44e | `0e51:0001` | Tested on one card for analog playback, four-channel capture, duplex, MIX and suspend/resume |
 | MAYA44 XTe | `0e51:0002` | Experimental. Hardware testing pending |
-| MAYA44 eX | `0e51:0003` | Experimental. Analog playback and panel period changes [reported on Debian 13](https://github.com/Nsch11/maya44-linux/pull/1) |
+| MAYA44 eX | `0e51:0003` | Tested on one card on Debian 13 for analog playback, microphone with 48 V, line and Hi-Z capture, monitoring, optical S/PDIF and suspend/resume |
 
 The driver targets these three PCIe models, all with PCI device ID
 `19fe:7000`. MAYA44e capture tests covered stream continuity and voice from
@@ -158,15 +158,18 @@ works independently of the two stereo devices.
 
 ## Known limits and test reports
 
-- S/PDIF internal loopback was tested on the MAYA44e. External S/PDIF
-  input and output are awaiting hardware testing.
+- S/PDIF internal loopback was tested on the MAYA44e. On a MAYA44 eX, optical
+  output was tested with a soundbar at 48, 88.2 and 96 kHz. Optical input was
+  tested with the card's own output cabled to it. It recorded cleanly at 96 kHz,
+  locked at 48 kHz, and did not lock at 88.2 kHz. Input from a source with its
+  own clock is awaiting testing.
 - On the tested MAYA44e, a faint whine was audible in the left channel of
   output 3/4 under both Linux and Windows. It was much less noticeable at
   88.2 or 96 kHz.
 - If you hear dropouts at small periods, try 512 frames as a baseline.
-- If you test an XTe or eX, please include the PCI subsystem ID
-  (`lspci -nnv -d 19fe:7000`), kernel version, sample rate, period size, and
-  which inputs, outputs or suspend modes you tested.
+- If you test an XTe, or a feature not listed above, please include the PCI
+  subsystem ID (`lspci -nnv -d 19fe:7000`), kernel version, sample rate, period
+  size, and which inputs, outputs or suspend modes you tested.
 
 ## License and credits
 
