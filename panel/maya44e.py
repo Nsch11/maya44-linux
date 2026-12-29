@@ -720,6 +720,9 @@ class MixerWindow(QMainWindow):
             for channel, meter in enumerate(strip.meters):
                 raw = None if values is None else values[index * 2 + channel]
                 meter.set_peak(raw)
+                if getattr(meter, 'tooltip_state', None) == (raw, error):
+                    continue
+                meter.tooltip_state = (raw, error)
                 localize(meter, 'setToolTip', lambda raw=raw, error=error:
                          translate('Panel', 'Hardware peak meter unavailable') + (': ' + error if error else '') if raw is None else
                          translate('Panel', 'Signal peak: {level} dBFS. Peak hold; red marks full scale.').format(

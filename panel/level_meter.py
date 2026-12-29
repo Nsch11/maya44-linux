@@ -62,6 +62,7 @@ class LevelMeter(QWidget):
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._advance)
+        self._painted = None
 
     @property
     def available(self):
@@ -119,7 +120,7 @@ class LevelMeter(QWidget):
         if became_available:
             self.availabilityChanged.emit(True)
         self._sync_timer()
-        self.update()
+        self._refresh()
 
     def set_available(self, available):
         if not available:
@@ -157,7 +158,15 @@ class LevelMeter(QWidget):
             if now > self._hold_until:
                 self._held_db = max(self._display_db,
                                     self._held_db - self.peak_decay_db_per_second * elapsed)
-        self.update()
+        self._refresh()
+
+    def _refresh(self):
+        """Repaint only when a sample or decay step moves something visible."""
+        state = (self.available, self.clipped,
+                 *(round(self._position(db) * 4) for db in (self._display_db, self._held_db)))
+        if state != self._painted:
+            self._painted = state
+            self.update()
 
     def showEvent(self, event):
         super().showEvent(event)
