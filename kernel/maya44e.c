@@ -178,7 +178,7 @@ struct maya {
 	u64 starts, stops;
 	u32 last_summary, last_pos[2];
 	unsigned long irq_window;
-	u32 irq_window_handled;
+	u32 irq_window_handled, irq_window_unexpected;
 };
 
 static bool maya_mmio_available(struct maya *m)
@@ -867,6 +867,7 @@ static irqreturn_t maya_irq(int irq, void *opaque)
 	if (time_after(jiffies, m->irq_window + HZ)) {
 		m->irq_window = jiffies;
 		m->irq_window_handled = 0;
+		m->irq_window_unexpected = 0;
 	}
 	/* Count only this device's asserted sources, not shared IRQ_NONE calls. */
 	if (++m->irq_window_handled > 8192)
@@ -892,7 +893,8 @@ static irqreturn_t maya_irq(int irq, void *opaque)
 	}
 	if (summary & ~0x0f) {
 		m->irq_unexpected++;
-		if (m->irq_unexpected >= 16)
+		/* Isolated events over days of uptime are not an IRQ storm. */
+		if (++m->irq_window_unexpected >= 16)
 			goto fatal;
 	}
 	if (capture_tick && m->capture.running && !m->capture.xrun &&
@@ -2740,6 +2742,7 @@ static int maya_resume(struct device *dev)
 	spin_lock_irqsave(&m->lock, flags);
 	m->irq_window = jiffies;
 	m->irq_window_handled = 0;
+	m->irq_window_unexpected = 0;
 	m->resume_count++;
 	m->capture.position = 0;
 	m->suspended = false;
