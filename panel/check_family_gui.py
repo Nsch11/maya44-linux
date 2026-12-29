@@ -25,7 +25,7 @@ class FamilyGuiChecks(unittest.TestCase):
                     self.assertEqual(window.meter_worker.factory.keywords['card'], 'hw:' + card_id)
                     title = next(w for w in window.findChildren(QLabel) if w.objectName()=='title')
                     self.assertEqual(title.text(), model)
-                    self.assertEqual(bool(title.toolTip()), subsystem != 1)
+                    self.assertEqual(bool(title.toolTip()), subsystem == 2)
                     self.assertEqual(window.mixer_area.verticalScrollBar().maximum(), 0)
                     self.assertEqual(card.writes, [])
             finally:
