@@ -167,6 +167,8 @@ works independently of the two stereo devices.
   output 3/4 under both Linux and Windows. It was much less noticeable at
   88.2 or 96 kHz.
 - If you hear dropouts at small periods, try 512 frames as a baseline.
+- On the tested MAYA44 eX, PipeWire playback at 44.1 kHz with 64 frames
+  sometimes restarted thousands of times per second for a fraction of a second.
 - If you test an XTe, or a feature not listed above, please include the PCI
   subsystem ID (`lspci -nnv -d 19fe:7000`), kernel version, sample rate, period
   size, and which inputs, outputs or suspend modes you tested.

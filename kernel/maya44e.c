@@ -483,6 +483,10 @@ static int maya_start_dma(struct maya *m, unsigned int first, u8 irq_control)
 	u32 status;
 	int pair, err;
 
+	/* A client restarting after every XRUN raises two interrupts per START.
+	 * Only interrupts that keep arriving without a START are a storm.
+	 */
+	m->irq_window_handled = 0;
 	dma_wmb();
 	for (pair = 1; pair >= 0; --pair) {
 		unsigned int slot = first + pair;
