@@ -735,5 +735,35 @@ License: GPL-3.0-or-later.</source>
             <source>Experimental model: hardware validation pending</source>
             <translation>Экспериментальная модель: проверка на реальном оборудовании ещё не выполнена</translation>
         </message>
+        <message>
+            <location filename="../maya44e.py" line="1" />
+            <source>Level of {other} sent to output {name}. It does not change the signal already on {name}</source>
+            <translation>Уровень {other}, подаваемый на выход {name}. Сигнал, уже идущий на {name}, не меняется</translation>
+        </message>
+        <message>
+            <location filename="../maya44e.py" line="1" />
+            <source>Input level</source>
+            <translation>Уровень входа</translation>
+        </message>
+        <message>
+            <location filename="../maya44e.py" line="1" />
+            <source>Below {level} dB this fader changes only the recording. The monitored sound stays at the same level</source>
+            <translation>Ниже {level} дБ этот фейдер меняет только запись. Громкость мониторинга не меняется</translation>
+        </message>
+        <message>
+            <location filename="../maya44e.py" line="1" />
+            <source>Remember +48 V</source>
+            <translation>Запоминать +48 В</translation>
+        </message>
+        <message>
+            <location filename="../maya44e.py" line="1" />
+            <source>Restores phantom power when the mixer starts, only if the input is still MIC. Leave this off if you change microphones</source>
+            <translation>Включает фантомное питание при запуске микшера, только если выбран вход MIC. Не включайте, если меняете микрофоны</translation>
+        </message>
+        <message>
+            <location filename="../digital_controls.py" line="1" />
+            <source>Not available at {rate} kHz</source>
+            <translation>Недоступно при {rate} кГц</translation>
+        </message>
     </context>
 </TS>

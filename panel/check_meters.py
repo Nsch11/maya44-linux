@@ -111,6 +111,21 @@ class MeterChecks(unittest.TestCase):
         finally:
             m.close();m.deleteLater();QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
 
+    def test_unchanged_levels_do_not_repaint_but_still_expire(self):
+        painted=[]
+        class Meter(LevelMeter):
+            def paintEvent(self,event):painted.append(1);super().paintEvent(event)
+        m=Meter(stale_timeout=.3);m.show();APP.processEvents()
+        try:
+            m.set_peak(0);wait_for(lambda:bool(painted));painted.clear()
+            for _ in range(10):m.set_peak(0);APP.processEvents();time.sleep(.02)
+            self.assertEqual(painted,[]);self.assertTrue(m.available)
+            m.set_peak(128);wait_for(lambda:bool(painted))
+            m.set_peak(0);painted.clear();wait_for(lambda:len(painted)>3)  # Decay stays visible.
+            painted.clear();wait_for(lambda:not m.available);wait_for(lambda:bool(painted))
+        finally:
+            m.close();m.deleteLater();QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
+
     def test_worker_releases_handle_while_hidden_and_reopens(self):
         events=[]
         class Reader:

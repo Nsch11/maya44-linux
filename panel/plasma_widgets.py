@@ -372,6 +372,7 @@ class Fader(QSlider):
         self.wheel_units = lambda: 1
         self._wheel_remainder = 0
         self._drag_offset = None
+        self.marker = None
         self.draw_scale = True
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
@@ -391,6 +392,12 @@ class Fader(QSlider):
 
     def _position(self, value):
         return 14 + QStyle.sliderPositionFromValue(self.minimum(), self.maximum(), value, self.height() - 28, True)
+
+    def set_marker(self, value):
+        """Mark where the control stops affecting part of the signal."""
+        if value != self.marker:
+            self.marker = value
+            self.update()
 
     def rail_x(self):
         return self.width() - 15 if self.draw_scale else self.width() / 2
@@ -419,6 +426,10 @@ class Fader(QSlider):
         painter.setClipPath(clip)
         painter.fillRect(QRectF(track.left(), y, track.width(), bottom - y), accent)
         painter.restore()
+        if self.marker is not None:
+            limit = self._position(self.marker)
+            painter.setPen(QPen(QColor('#e8b85b' if bg.lightnessF() < .5 else '#a66b00'), 2))
+            painter.drawLine(QPointF(x - 9, limit), QPointF(x + 9, limit))
         font = painter.font()
         font.setPointSizeF(max(8, font.pointSizeF() - 2))
         painter.setFont(font)

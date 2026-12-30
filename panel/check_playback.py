@@ -100,7 +100,7 @@ class FakePipeWire(PlaybackBackend):
                 self.active = True
                 self.node_state = 'running'
         elif args[:2] == ('pw-cli', 'send-command'):
-            assert args[2:] == ('34', 'Suspend')
+            assert args[2:] == ('34', 'Suspend', '{}'), 'pw-cli 1.4 needs a JSON body'
             assert self.stream_sink != 400, 'Must unlink busy streams before suspend'
             self.active = False
             self.node_state = 'suspended'

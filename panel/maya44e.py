@@ -38,6 +38,7 @@ BASE = Path(__file__).resolve().parent
 ROUTES = ("out12.enabled", "out34.enabled")
 ICON = BASE / "assets/maya44e.svg"
 MUTED_ICON = BASE / "assets/maya44e-muted.svg"
+MONITOR_LIMIT = 213  # Input fader position for -21 dB with input gain at 0.
 
 
 class MixerWorker(QThread):
@@ -55,6 +56,7 @@ class MixerWorker(QThread):
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.pending = {}
+        self.phantom_restore_pending = False
         self.revision = 0
         self.closing = False
         self.connected = False
@@ -64,9 +66,23 @@ class MixerWorker(QThread):
         with self.lock:
             if self.closing or not self.connected:
                 return
+            if key in ('in12.source', 'phantom.enabled'):
+                self.phantom_restore_pending = False
             self.pending[key] = values
             self.revision += 1
         self.wake.set()
+
+    def restore_phantom(self):
+        with self.lock:
+            if self.closing or not self.connected:
+                return
+            self.phantom_restore_pending = True
+            self.revision += 1
+        self.wake.set()
+
+    def cancel_phantom_restore(self):
+        with self.lock:
+            self.phantom_restore_pending = False
 
     def current_revision(self):
         with self.lock:
@@ -103,7 +119,15 @@ class MixerWorker(QThread):
                     self.backend.write(key, values)
                 if closing:
                     return
-                if changes or time.monotonic() >= next_read:
+                # Keep cancellation and the automatic write ordered even after
+                # the regular queue has been drained.
+                with self.lock:
+                    restore_phantom = (self.phantom_restore_pending and not self.closing
+                                       and revision == self.revision)
+                    if restore_phantom:
+                        self.phantom_restore_pending = False
+                        self.backend.write('phantom.enabled', (1,))
+                if changes or restore_phantom or time.monotonic() >= next_read:
                     values = self.backend.read()
                     with self.lock:
                         fresh = revision == self.revision
@@ -115,6 +139,7 @@ class MixerWorker(QThread):
                 # A disconnect discards requests; reconnect must not replay them.
                 with self.lock:
                     self.pending.clear()
+                    self.phantom_restore_pending = False
                     self.revision += 1
                     self.connected = False
                 self.unavailable.emit(str(exc))
@@ -144,6 +169,7 @@ class PairBox(Card):
         super().__init__()
         self.setObjectName('strip')
         self.window, self.pair, self.mix = window, pair, mix
+        self.name, self.other_name = name, other
         self.faders, self.displays, self.meters = [], [], []
         outer = self.body
         outer.setContentsMargins(0, 0, 0, 0)
@@ -232,7 +258,10 @@ class PairBox(Card):
                        number((raw - 255) * 0.5, 1) if channel < 2 else number(raw - 48, 0))
             localize(display, 'setText', lambda channel=channel, readout=readout:
                      translate('Panel', '{text} dB').format(text=readout()) if channel == 2 else readout())
-            localize(slider, 'setToolTip', lambda readout=readout: translate('Panel', '{text} dB').format(text=readout()))
+            localize(slider, 'setToolTip', lambda channel=channel, readout=readout:
+                     translate('Panel', '{text} dB').format(text=readout()) + (
+                         '' if channel < 2 else '\n' + translate('Panel', 'Level of {other} sent to output {name}. It does not change the signal already on {name}').format(
+                             other=self.other_name, name=self.name)))
         for checkbox, checked in (
             (self.direct, not bool(values[f"{self.pair}.enabled"][0])),
             (self.mix_on, bool(values[f"{self.mix}.enabled"][0])),
@@ -240,6 +269,41 @@ class PairBox(Card):
             checkbox.blockSignals(True)
             checkbox.setChecked(checked)
             checkbox.blockSignals(False)
+
+
+class PhantomMemory:
+    """Opt-in memory of the 48 V switch. The driver always starts with it off."""
+    def __init__(self, theme, card_id):
+        self.settings = theme.settings if theme.persist else None
+        self.prefix = f'phantom/{card_id}/'
+        self.values = {name: self.settings is not None and
+                       self.settings.value(self.prefix + name, False, type=bool)
+                       for name in ('remember', 'on')}
+        self.pending = self.values['remember'] and self.values['on']
+
+    def _store(self, name, value):
+        self.values[name] = bool(value)
+        if self.settings is not None:
+            self.settings.setValue(self.prefix + name, bool(value))
+            self.settings.sync()
+
+    def set_remember(self, on, current):
+        if not on:
+            self.pending = False
+        self._store('on', on and current)
+        self._store('remember', on)
+
+    def record(self, on):
+        """Follow only explicit choices made in this mixer."""
+        self.pending = False
+        if self.values['remember']:
+            self._store('on', on)
+
+    def take(self, values):
+        """Once per start: whether to switch 48 V on for this first reading."""
+        pending, self.pending = self.pending, False
+        return bool(pending and values.get('phantom.enabled') == (0,)
+                    and values.get('in12.source') == (1,))
 
 
 class InputBox(InputPreview):
@@ -274,6 +338,7 @@ class InputBox(InputPreview):
         # Kernel also drops phantom when leaving Mic. Mirror it immediately.
         if self.pair == 'in12' and 'phantom.enabled' in self.window.values:
             self.window.values['phantom.enabled'] = (0,)
+            self.window.phantom_memory.record(False)
         self.window.write(self.pair + '.source', (source,))
 
     def set_phantom(self, on):
@@ -287,6 +352,7 @@ class InputBox(InputPreview):
             if answer != QMessageBox.StandardButton.Yes:
                 self.phantom.setChecked(False)
                 return
+        self.window.phantom_memory.record(on)
         self.window.write('phantom.enabled', (int(on),))
 
     def changed(self, channel, raw):
@@ -329,6 +395,14 @@ class InputBox(InputPreview):
             slider.setEnabled(not digital)
             display.setEnabled(not digital)
             localize(display, 'setText', lambda raw=raw, digital=digital: '—' if digital else '−∞' if raw == 0 else number((raw-145)*.5, 1))
+        # Below -21 dB of total gain the codec attenuates after its ADC, which
+        # the analog monitor path never passes (WM8776 R14/R15).
+        limit = MONITOR_LIMIT - gain if values[self.monitor_key][0] and not digital else None
+        for slider in self.faders:
+            slider.set_marker(limit)
+            localize(slider, 'setToolTip', lambda limit=limit: translate('Panel', 'Input level') if limit is None else
+                     translate('Panel', 'Below {level} dB this fader changes only the recording. The monitored sound stays at the same level').format(
+                         level=number((limit - 255) * .5, 1)))
         for widget, on in ((self.monitor, values[self.monitor_key][0]),
                            (self.mute, not values[self.pair + '.enabled'][0])):
             widget.blockSignals(True)
@@ -485,6 +559,7 @@ class MixerWindow(QMainWindow):
         localize(self, 'setWindowTitle', lambda: self.model)
         self.setWindowIcon(asset_icon(ICON))
         self.theme = QApplication.instance().maya_theme
+        self.phantom_memory = PhantomMemory(self.theme, self.device.card_id)
         self.language = QApplication.instance().maya_language
         root = QWidget()
         self.setCentralWidget(root)
@@ -496,7 +571,7 @@ class MixerWindow(QMainWindow):
         icon.setPixmap(asset_icon(ICON).pixmap(30, 30))
         header.addWidget(icon)
         model_label = label(self.model, 'title')
-        localize(model_label, 'setToolTip', lambda: translate('Panel', 'Experimental model: hardware validation pending') if self.device.subsystem != 1 else '')
+        localize(model_label, 'setToolTip', lambda: translate('Panel', 'Experimental model: hardware validation pending') if self.device.subsystem == 2 else '')
         header.addWidget(model_label)
         header.addStretch()
         self.status = ConnectionStatus()
@@ -639,6 +714,16 @@ class MixerWindow(QMainWindow):
         self.wheel_choice.setCurrentIndex(self.wheel_choice.findData(self.theme.wheel_db))
         self.wheel_choice.currentIndexChanged.connect(lambda: self.theme.set_wheel(self.wheel_choice.currentData()))
         preferences.addWidget(self.wheel_choice, 4, 1)
+        preferences.addWidget(divider(), 5, 0, 1, 2)
+        names = QVBoxLayout()
+        names.addWidget(label(lambda: translate('Panel', 'Remember +48 V'), 'sectionTitle'))
+        names.addWidget(label(lambda: translate('Panel', 'Restores phantom power when the mixer starts, only if the input is still MIC. Leave this off if you change microphones'), 'caption', True))
+        preferences.addLayout(names, 6, 0)
+        self.phantom_choice = QCheckBox()
+        localize(self.phantom_choice, 'setAccessibleName', lambda: translate('Panel', 'Remember +48 V'))
+        self.phantom_choice.setChecked(self.phantom_memory.values['remember'])
+        self.phantom_choice.toggled.connect(self.set_remember_phantom)
+        preferences.addWidget(self.phantom_choice, 6, 1)
         appearance.body.addLayout(preferences)
         settings_layout.addWidget(appearance)
         settings_layout.addStretch()
@@ -720,6 +805,9 @@ class MixerWindow(QMainWindow):
             for channel, meter in enumerate(strip.meters):
                 raw = None if values is None else values[index * 2 + channel]
                 meter.set_peak(raw)
+                if getattr(meter, 'tooltip_state', None) == (raw, error):
+                    continue
+                meter.tooltip_state = (raw, error)
                 localize(meter, 'setToolTip', lambda raw=raw, error=error:
                          translate('Panel', 'Hardware peak meter unavailable') + (': ' + error if error else '') if raw is None else
                          translate('Panel', 'Signal peak: {level} dBFS. Peak hold; red marks full scale.').format(
@@ -803,9 +891,16 @@ class MixerWindow(QMainWindow):
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
         self.render()
+        if self.phantom_memory.take(values):
+            self.worker.restore_phantom()
         if first_ready:
             # Enabled controls may have different metrics from the loading state.
             QTimer.singleShot(0, self.fit_minimum_size)
+
+    def set_remember_phantom(self, on):
+        if not on:
+            self.worker.cancel_phantom_restore()
+        self.phantom_memory.set_remember(on, self.values.get('phantom.enabled') == (1,))
 
     def failed(self, detail):
         self.ready = False

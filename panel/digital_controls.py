@@ -174,6 +174,7 @@ class DigitalBox(Card):
     def select_input(self):
         digital = self.input.currentData() == 1
         self.window.values['phantom.enabled'] = (0,)
+        self.window.phantom_memory.record(False)
         if digital:
             self.window.values['monitor12.enabled'] = (0,)
         self.window.write('in12.source', (2 if digital else self.last_analog_source,))
@@ -202,7 +203,11 @@ class DigitalBox(Card):
         rate = values.get('spdif.capture.rate', (0,))[0]
         locked = values.get('spdif.capture.locked', (0,))[0]
         professional = values.get('spdif.capture.professional', (0,))[0]
-        localize(self.signal, 'setText', lambda: translate('Panel', 'No signal') + '\n—' if not locked else
+        # The receiver never locks at 88.2 kHz, so a good source looks absent.
+        playback = self.window.playback_box.state
+        unsupported = playback is not None and playback['hardware']['rate'] == 88200
+        localize(self.signal, 'setText', lambda: translate('Panel', 'Not available at {rate} kHz').format(rate=number(88.2))
+                 if not locked and unsupported else translate('Panel', 'No signal') + '\n—' if not locked else
                  translate('Panel', 'Locked') + '\n' +
                  translate('Panel', '{rate} kHz · {format}').format(
                      rate=number(rate / 1000) if rate else '—', format='PRO' if professional else 'CON'))

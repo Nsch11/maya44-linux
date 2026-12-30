@@ -451,7 +451,8 @@ class PlaybackBackend:
                 while True:
                     # The shared PCM is an internal PipeWire node rather than
                     # a public Pulse sink when the stereo endpoints are enabled.
-                    self._run('pw-cli', 'send-command', str(node['id']), 'Suspend')
+                    # pw-cli 1.4 rejects a missing JSON body, yet still exits 0.
+                    self._run('pw-cli', 'send-command', str(node['id']), 'Suspend', '{}')
                     if not self._hardware()['active']:
                         break
                     if time.monotonic() > deadline:

@@ -12,6 +12,7 @@ from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QCheckBox, QLabel, QSlider, QSpinBox
 from alsa_backend import DemoBackend, move_stereo, parse_contents, validate
+from card_discovery import MayaDevice
 from maya44e import MixerWindow, apply_style
 from plasma_widgets import ThemeManager
 
@@ -339,6 +340,116 @@ class PanelChecks(unittest.TestCase):
         self.assertEqual(self.card.values['in12.volume'], (135, 135))
         self.assertEqual(self.card.values['phantom.enabled'], (0,))
 
+    def test_monitor_marks_where_input_faders_stop_affecting_it(self):
+        strip = self.window.input_previews[1]
+        self.assertIsNone(strip.faders[0].marker)
+        strip.monitor.click()
+        wait_for(lambda: self.card.values['monitor34.enabled'] == (1,))
+        # WM8776 0xA5 (-21 dB) is the lowest analog step: 62 + raw + gain.
+        self.assertEqual(62 + strip.faders[0].marker - 110, 0xa5)
+        strip.gain.setValue(20)
+        wait_for(lambda: self.card.values['in34.gain'] == (20,))
+        self.assertEqual(62 + strip.faders[1].marker - 110 + 20, 0xa5)
+        self.assertIn('31', strip.faders[0].toolTip())
+        strip.monitor.click()
+        wait_for(lambda: self.card.values['monitor34.enabled'] == (0,))
+        self.assertIsNone(strip.faders[0].marker)
+
+    def reopen(self, theme, source=1, phantom=0):
+        """Start another mixer on a card whose driver reset 48 V to off."""
+        card = FakeCard()
+        card.values.update({'in12.source': (source,), 'phantom.enabled': (phantom,)})
+        with patch.object(APP, 'maya_theme', theme):
+            window = MixerWindow(card, demo=True)
+        self.addCleanup(self.dispose, window)
+        wait_for(lambda: window.ready)
+        # Let a further snapshot arrive so a late write would be visible.
+        time.sleep(.1)
+        APP.processEvents()
+        wait_for(lambda: not window.worker.pending)
+        time.sleep(.1)
+        APP.processEvents()
+        return window, card
+
+    @staticmethod
+    def dispose(window):
+        window.request_exit()
+        wait_for(lambda: not window.worker.isRunning())
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_phantom_memory_is_opt_in_and_requires_the_same_source(self):
+        on = [('phantom.enabled', (1,))]
+        with tempfile.TemporaryDirectory() as directory:
+            theme = ThemeManager(APP, persist=True, config_dir=directory)
+            self.addCleanup(APP.maya_theme.reload)
+            self.addCleanup(theme.deleteLater)
+            window, card = self.reopen(theme, phantom=1)
+            self.assertFalse(window.phantom_choice.isChecked())
+            _, card = self.reopen(theme)
+            self.assertEqual(card.writes, [])
+            window.phantom_choice.click()
+            _, card = self.reopen(theme)
+            self.assertEqual(card.writes, on)
+            for source in (0, 2):
+                _, card = self.reopen(theme, source=source)
+                self.assertEqual(card.writes, [])
+            # Leaving MIC forgets it, even if MIC is selected again later.
+            window, card = self.reopen(theme)
+            window.input_previews[0].source_buttons[0].click()
+            wait_for(lambda: card.values['in12.source'] == (0,))
+            _, card = self.reopen(theme)
+            self.assertEqual(card.writes, [])
+            window.phantom_choice.click()
+            _, card = self.reopen(theme)
+            self.assertEqual(card.writes, [])
+
+    def test_phantom_memory_does_not_undo_a_later_external_switch_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            theme = ThemeManager(APP, persist=True, config_dir=directory)
+            self.addCleanup(APP.maya_theme.reload)
+            self.addCleanup(theme.deleteLater)
+            window, card = self.reopen(theme, phantom=1)
+            window.phantom_choice.click()
+            card.values['phantom.enabled'] = (0,)
+            wait_for(lambda: window.values['phantom.enabled'] == (0,))
+            card.down = True
+            wait_for(lambda: not window.ready)
+            card.down = False
+            wait_for(lambda: window.ready)
+            time.sleep(.1)
+            APP.processEvents()
+            self.assertEqual(card.writes, [])
+
+    def test_disabling_phantom_memory_cancels_startup_restore(self):
+        for first_snapshot_received in (False, True):
+            with self.subTest(first_snapshot_received=first_snapshot_received), tempfile.TemporaryDirectory() as directory:
+                theme = ThemeManager(APP, persist=True, config_dir=directory)
+                card = FakeCard()
+                card.values['in12.source'] = (1,)
+                for key in ('remember', 'on'):
+                    theme.settings.setValue(f'phantom/{MayaDevice().card_id}/{key}', True)
+                with patch.object(APP, 'maya_theme', theme):
+                    window = MixerWindow(card, demo=True, start_worker=False)
+                try:
+                    self.assertTrue(window.phantom_choice.isChecked())
+                    if first_snapshot_received:
+                        window.worker.connected = True
+                        window.received(0, card.read())
+                    window.phantom_choice.click()
+                    window.worker.start()
+                    wait_for(lambda: window.ready)
+                    # A second snapshot with an unrelated change confirms the queue ran.
+                    window.worker.submit('out12.volume', (188, 188))
+                    wait_for(lambda: window.values['out12.volume'] == (188, 188))
+                    self.assertEqual(card.writes, [('out12.volume', (188, 188))])
+                    self.assertEqual(window.values['phantom.enabled'], (0,))
+                    self.assertFalse(window.phantom_choice.isChecked())
+                finally:
+                    self.dispose(window)
+                    theme.deleteLater()
+                    APP.maya_theme.reload()
+
     def test_digital_controls_visible_on_main_without_settings_or_writes(self):
         w = self.window
         w.show()
@@ -447,6 +558,16 @@ class PanelChecks(unittest.TestCase):
         self.assertIn('PRO', box.signal.text())
         self.assertEqual(len(self.card.writes), writes)
         self.assertFalse(any(k.startswith('spdif.capture.') for k, _ in self.card.writes))
+
+    def test_digital_input_explains_unsupported_rate(self):
+        box, playback = self.window.digital_box, self.window.worker.playback
+        wait_for(lambda: 'Нет сигнала' in box.signal.text())
+        playback.saved = {'rate': 88200, 'period': 256}
+        wait_for(lambda: '88,2' in box.signal.text())
+        self.assertNotIn('Нет сигнала', box.signal.text())
+        playback.saved = {'rate': 48000, 'period': 256}
+        wait_for(lambda: 'Нет сигнала' in box.signal.text())
+        self.assertEqual(self.card.writes, [])
 
     def test_global_mute_preserves_digital_transmitter_state(self):
         box = self.window.digital_box
