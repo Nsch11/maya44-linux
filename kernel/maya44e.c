@@ -43,6 +43,9 @@
 #define MAYA_DESC_BYTES 0x10100
 #define MAYA_POLL_LIMIT 100
 #define MAYA_IRQ_SUMMARY 0x4b0
+/* Unattended recoveries allowed per window before the card stays stopped. */
+#define MAYA_RECOVERY_LIMIT 3
+#define MAYA_RECOVERY_WINDOW (10 * 60 * HZ)
 
 static bool experimental;
 module_param(experimental, bool, 0444);
@@ -51,7 +54,7 @@ MODULE_PARM_DESC(experimental, "Required opt-in for an experimental analog playb
 static bool diagnostic_controls;
 module_param(diagnostic_controls, bool, 0444);
 MODULE_PARM_DESC(diagnostic_controls,
-		 "Expose reversible WM8776 DAC channel-swap controls for noise localization");
+		 "Expose WM8776 DAC channel-swap controls and a fault trigger for recovery tests");
 
 static bool diagnostic_skip_e0;
 module_param(diagnostic_skip_e0, bool, 0444);
@@ -165,6 +168,15 @@ struct maya {
 	dma_addr_t ring_dma[2], desc_dma, table_dma;
 	bool enabled, regions, irq_requested, running, fault, removing, suspended;
 	bool mmio_lost; /* Sticky; no PCI error recovery is implemented. */
+	/* Restores the board after a fault. Never takes a PCM stream lock while
+	 * holding codec_lock, so prepare and open may wait for it.
+	 */
+	struct delayed_work recover_work;
+	bool recovering;
+	unsigned int recover_attempts;
+	unsigned long recover_window;
+	u64 faults, recoveries;
+	struct snd_kcontrol *phantom_control;
 	bool playback_preparing;
 	bool diagnostic_inputs_running, diagnostic_inputs_ready;
 	unsigned int suspend_rate;
@@ -178,7 +190,7 @@ struct maya {
 	u64 starts, stops;
 	u32 last_summary, last_pos[2];
 	unsigned long irq_window;
-	u32 irq_window_handled;
+	u32 irq_window_handled, irq_window_unexpected;
 };
 
 static bool maya_mmio_available(struct maya *m)
@@ -363,6 +375,11 @@ static void maya_fatal(struct maya *m)
 
 	WRITE_ONCE(m->fault, true);
 	maya_quiesce(m, !m->suspended);
+	if (notify)
+		m->faults++;
+	/* Probe failures unwind instead. Lost MMIO cannot be reinitialized. */
+	if (notify && m->irq_requested && !READ_ONCE(m->mmio_lost))
+		schedule_delayed_work(&m->recover_work, msecs_to_jiffies(50));
 	/* Only running streams can need deferred XRUN notification. After STOP,
 	 * no producer can enqueue work for that stream; sync_stop drains it.
 	 */
@@ -378,6 +395,15 @@ static void maya_fault_work(struct work_struct *work)
 
 	/* close follows sync_stop and cannot clear this pointer until we finish. */
 	snd_pcm_stop_xrun(READ_ONCE(stream->substream));
+}
+
+/* Let a new stream or control change use the card once a pending recovery
+ * finishes. Sleeps; the caller holds neither codec_lock nor a stream lock.
+ */
+static void maya_wait_recovery(struct maya *m)
+{
+	if (READ_ONCE(m->fault) || READ_ONCE(m->recovering))
+		flush_delayed_work(&m->recover_work);
 }
 
 /* DMA must already be stopped, or probe must have exclusive ownership with
@@ -457,6 +483,10 @@ static int maya_start_dma(struct maya *m, unsigned int first, u8 irq_control)
 	u32 status;
 	int pair, err;
 
+	/* A client restarting after every XRUN raises two interrupts per START.
+	 * Only interrupts that keep arriving without a START are a storm.
+	 */
+	m->irq_window_handled = 0;
 	dma_wmb();
 	for (pair = 1; pair >= 0; --pair) {
 		unsigned int slot = first + pair;
@@ -867,6 +897,7 @@ static irqreturn_t maya_irq(int irq, void *opaque)
 	if (time_after(jiffies, m->irq_window + HZ)) {
 		m->irq_window = jiffies;
 		m->irq_window_handled = 0;
+		m->irq_window_unexpected = 0;
 	}
 	/* Count only this device's asserted sources, not shared IRQ_NONE calls. */
 	if (++m->irq_window_handled > 8192)
@@ -892,7 +923,8 @@ static irqreturn_t maya_irq(int irq, void *opaque)
 	}
 	if (summary & ~0x0f) {
 		m->irq_unexpected++;
-		if (m->irq_unexpected >= 16)
+		/* Isolated events over days of uptime are not an IRQ storm. */
+		if (++m->irq_window_unexpected >= 16)
 			goto fatal;
 	}
 	if (capture_tick && m->capture.running && !m->capture.xrun &&
@@ -1024,6 +1056,7 @@ static int maya_open(struct snd_pcm_substream *s)
 	struct maya *m = snd_pcm_substream_chip(s);
 	int err;
 
+	maya_wait_recovery(m);
 	if (READ_ONCE(m->fault) || READ_ONCE(m->removing) || READ_ONCE(m->suspended))
 		return -EIO;
 	s->runtime->hw = maya_pcm_hardware;
@@ -1182,6 +1215,7 @@ static int maya_prepare(struct snd_pcm_substream *s)
 	    (diagnostic_four_dma && s->runtime->rate < 32000) ||
 	    (diagnostic_rate && s->runtime->rate != diagnostic_rate))
 		return -EINVAL;
+	maya_wait_recovery(m);
 	/* Linked prepare can reach this stream without the core copy gate. */
 	if (!atomic_dec_unless_positive(&s->runtime->buffer_accessing))
 		return -EBUSY;
@@ -1432,6 +1466,7 @@ static int maya_capture_open(struct snd_pcm_substream *s)
 
 	if (diagnostic_four_dma)
 		return -EBUSY;
+	maya_wait_recovery(m);
 	if (READ_ONCE(m->fault) || READ_ONCE(m->removing) || READ_ONCE(m->suspended))
 		return -EIO;
 	s->runtime->hw = maya_pcm_hardware;
@@ -1484,6 +1519,7 @@ static int maya_capture_prepare(struct snd_pcm_substream *s)
 	    !maya_valid_period(period) || s->runtime->buffer_size != period * 2 ||
 	    s->runtime->rate < 32000 || !maya_find_rate(s->runtime->rate))
 		return -EINVAL;
+	maya_wait_recovery(m);
 	if (!atomic_dec_unless_positive(&s->runtime->buffer_accessing))
 		return -EBUSY;
 	mutex_lock(&m->codec_lock);
@@ -1768,6 +1804,7 @@ static int maya_ctl_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 	if (a < 0 || a > (kind == CTL_DAC ? 255 : kind == CTL_MIX_VOLUME ? 48 : 1) ||
 	    (kind == CTL_DAC && (b < 0 || b > 255)))
 		return -EINVAL;
+	maya_wait_recovery(m);
 	mutex_lock(&m->codec_lock);
 	if (READ_ONCE(m->fault) || READ_ONCE(m->removing) || READ_ONCE(m->suspended)) {
 		err = -EIO;
@@ -1866,9 +1903,37 @@ static const struct snd_kcontrol_new maya_controls[] = {
 	MAYA_CONTROL("Output 3-4 Crossmix Playback Switch", CTL_MIX_SWITCH, 1, NULL),
 };
 
+/* Stops the card exactly like a real fault. Always reads back as off. */
+static int maya_fault_trigger_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = 0;
+	return 0;
+}
+
+static int maya_fault_trigger_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	struct maya *m = snd_kcontrol_chip(k);
+
+	if (!v->value.integer.value[0])
+		return 0;
+	guard(mutex)(&m->codec_lock);
+	guard(spinlock_irqsave)(&m->lock);
+	if (m->fault || m->removing || m->suspended)
+		return -EIO;
+	maya_fatal(m);
+	return 0;
+}
+
 static const struct snd_kcontrol_new maya_diagnostic_controls[] = {
 	MAYA_CONTROL("Diagnostic DAC 1-2 Swap Switch", CTL_DAC_SWAP, 0, NULL),
 	MAYA_CONTROL("Diagnostic DAC 3-4 Swap Switch", CTL_DAC_SWAP, 1, NULL),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Diagnostic Fault Trigger Switch",
+		.info = snd_ctl_boolean_mono_info,
+		.get = maya_fault_trigger_get,
+		.put = maya_fault_trigger_put,
+	},
 };
 
 /* Input register facts checked against original 0x144d0/0x14580/0x15c00
@@ -1966,6 +2031,7 @@ static int maya_input_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 		(kind == INPUT_SOURCE && !pair) ? 2 : 1) ||
 	    (kind == INPUT_VOLUME && (b < 0 || b > 145)))
 		return -EINVAL;
+	maya_wait_recovery(m);
 	mutex_lock(&m->codec_lock);
 	if (READ_ONCE(m->fault) || READ_ONCE(m->removing) || READ_ONCE(m->suspended)) {
 		err = -EIO;
@@ -2208,6 +2274,7 @@ static int maya_spdif_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 
 	if (value < 0 || value > 1 || k->private_value > SPDIF_ENABLE)
 		return -EINVAL;
+	maya_wait_recovery(m);
 	mutex_lock(&m->codec_lock);
 	spin_lock_irqsave(&m->lock, flags);
 	if (m->fault || m->removing || m->suspended) {
@@ -2379,22 +2446,36 @@ static void maya_status(struct snd_info_entry *entry, struct snd_info_buffer *bu
 	snd_iprintf(buffer, "pointer_calls=%llu starts=%llu stops=%llu\n",
 		    READ_ONCE(m->pointer_calls), READ_ONCE(m->starts),
 		    READ_ONCE(m->stops));
+	snd_iprintf(buffer, "faults=%llu recoveries=%llu recovering=%u\n",
+		    READ_ONCE(m->faults), READ_ONCE(m->recoveries),
+		    READ_ONCE(m->recovering));
 	snd_iprintf(buffer, "reset_timeouts=%llu codec_timeouts=%llu\n",
 		    READ_ONCE(m->reset_timeouts),
 		    READ_ONCE(m->codec_timeouts));
 }
 
+static void maya_recover(struct work_struct *work);
+
+/* Stop the hardware for good. Runs before ALSA frees the controls and PCM
+ * that recovery uses, and again from maya_free for early probe failures.
+ */
+static void maya_shutdown(struct maya *m)
+{
+	scoped_guard(spinlock_irqsave, &m->lock)
+		m->removing = true;
+	/* removing prevents requeueing and keeps a running recovery offline. */
+	cancel_delayed_work_sync(&m->recover_work);
+	guard(spinlock_irqsave)(&m->lock);
+	if (m->enabled)
+		maya_fatal(m);
+}
+
 static void maya_free(struct snd_card *card)
 {
 	struct maya *m = card->private_data;
-	unsigned long flags;
 	unsigned int pair;
 
-	spin_lock_irqsave(&m->lock, flags);
-	m->removing = true;
-	if (m->enabled)
-		maya_fatal(m);
-	spin_unlock_irqrestore(&m->lock, flags);
+	maya_shutdown(m);
 	cancel_delayed_work_sync(&m->spdif_work);
 	cancel_work_sync(&m->playback.fault_work);
 	cancel_work_sync(&m->capture.stream.fault_work);
@@ -2419,7 +2500,7 @@ static void maya_free(struct snd_card *card)
 static const struct maya_model maya_models[] = {
 	{ "MAYA44e", "MAYA44e", false },
 	{ "MAYA44XTe", "MAYA44 XTe", true },
-	{ "MAYA44eX", "MAYA44 eX", true },
+	{ "MAYA44eX", "MAYA44 eX", false },
 };
 
 static int maya_probe(struct pci_dev *pci, const struct pci_device_id *id)
@@ -2458,6 +2539,7 @@ static int maya_probe(struct pci_dev *pci, const struct pci_device_id *id)
 	m->buffer_frames = MAYA_DEFAULT_PERIOD * 2;
 	m->spdif_enabled = true;
 	INIT_DELAYED_WORK(&m->spdif_work, maya_spdif_watchdog);
+	INIT_DELAYED_WORK(&m->recover_work, maya_recover);
 	INIT_WORK(&m->playback.fault_work, maya_fault_work);
 	INIT_WORK(&m->capture.stream.fault_work, maya_fault_work);
 	spin_lock_init(&m->lock);
@@ -2540,9 +2622,13 @@ static int maya_probe(struct pci_dev *pci, const struct pci_device_id *id)
 			goto fail;
 	}
 	for (pair = 0; pair < ARRAY_SIZE(maya_input_controls); ++pair) {
-		err = snd_ctl_add(card, snd_ctl_new1(&maya_input_controls[pair], m));
+		struct snd_kcontrol *control = snd_ctl_new1(&maya_input_controls[pair], m);
+
+		err = snd_ctl_add(card, control);
 		if (err)
 			goto fail;
+		if (maya_input_controls[pair].private_value >> 8 == INPUT_PHANTOM)
+			m->phantom_control = control;
 	}
 	for (pair = 0; pair < ARRAY_SIZE(maya_spdif_controls); ++pair) {
 		err = snd_ctl_add(card, snd_ctl_new1(&maya_spdif_controls[pair], m));
@@ -2589,6 +2675,7 @@ static int maya_probe(struct pci_dev *pci, const struct pci_device_id *id)
 		 m->rate, diagnostic_rate ? "fixed" : "PCM-negotiated", m->period_frames);
 	return 0;
 fail:
+	maya_shutdown(m);
 	pci_set_drvdata(pci, NULL);
 	snd_card_free(card);
 	return err;
@@ -2600,16 +2687,18 @@ static void maya_remove(struct pci_dev *pci)
 
 	if (card) {
 		snd_card_disconnect(card);
+		maya_shutdown(card->private_data);
 		snd_card_free(card);
 		pci_set_drvdata(pci, NULL);
 	}
 }
 
 /* codec_lock held; IRQ and all PCM/controls/MMIO readers remain gated by
- * suspended until the complete board state is restored. PCI core restores
- * power/config space before calling resume; DMA stays disabled here.
+ * suspended until the complete board state is restored. After sleep the PCI
+ * core has restored power/config space; after a fault the device stayed in D0.
+ * DMA stays disabled here.
  */
-static int maya_restore_after_sleep(struct maya *m)
+static int maya_restore_board(struct maya *m)
 {
 	unsigned int pair;
 	u8 gpio, mux;
@@ -2623,7 +2712,7 @@ static int maya_restore_after_sleep(struct maya *m)
 	maya_configure_buffer(m, m->period_frames);
 	m->last_pos[1] = 0;
 	m->last_pos[0] = 0;
-	/* A retained rate cache must not suppress clock programming after S3. */
+	/* A retained rate cache must not suppress clock programming. */
 	m->rate = 0;
 	err = maya_controller_init(m);
 	if (err)
@@ -2679,6 +2768,96 @@ static int maya_restore_after_sleep(struct maya *m)
 	return maya_read_control32(m, 0x184, &peak);
 }
 
+/* m->lock held, board restored: open the gate for IRQs, streams and controls. */
+static void maya_restore_finish(struct maya *m)
+{
+	m->irq_window = jiffies;
+	m->irq_window_handled = 0;
+	m->irq_window_unexpected = 0;
+	m->capture.position = 0;
+	m->suspended = false;
+	pci_set_master(m->pci);
+	pci_intx(m->pci, 1);
+}
+
+/* Reinitialize the board after a fault, as on resume. Mixer settings, routes
+ * and the sample clock come from the cached state; phantom power stays off.
+ * Streams were stopped with XRUN and restart through prepare.
+ */
+static void maya_recover(struct work_struct *work)
+{
+	struct maya *m = container_of(to_delayed_work(work), struct maya, recover_work);
+	struct device *dev = &m->pci->dev;
+	bool retry = false;
+	int err;
+
+	/* Deliver XRUN first: a stopped stream must not see a working card. */
+	flush_work(&m->playback.fault_work);
+	flush_work(&m->capture.stream.fault_work);
+
+	mutex_lock(&m->codec_lock);
+	scoped_guard(spinlock_irqsave, &m->lock) {
+		/* A suspended card is restored by resume instead. */
+		if (!m->fault || m->removing || m->suspended || m->mmio_lost) {
+			err = -ECANCELED;
+		} else {
+			if (time_after(jiffies, m->recover_window + MAYA_RECOVERY_WINDOW)) {
+				m->recover_window = jiffies;
+				m->recover_attempts = 0;
+			}
+			err = m->recover_attempts < MAYA_RECOVERY_LIMIT ? 0 : -EIO;
+		}
+		if (!err) {
+			m->recover_attempts++;
+			if (m->rate)
+				m->suspend_rate = m->rate;
+			m->suspended = true;
+			WRITE_ONCE(m->recovering, true);
+			WRITE_ONCE(m->fault, false);
+		}
+	}
+	if (err) {
+		mutex_unlock(&m->codec_lock);
+		if (err == -EIO)
+			dev_err(dev, "repeated faults; card stopped until the driver is reloaded\n");
+		return;
+	}
+	dev_warn(dev, "hardware fault: restoring the card (attempt %u/%u, codec timeouts %llu, DMA reset timeouts %llu)\n",
+		 m->recover_attempts, MAYA_RECOVERY_LIMIT, m->codec_timeouts,
+		 m->reset_timeouts);
+	synchronize_irq(m->pci->irq);
+	err = maya_restore_board(m);
+	if (!err)
+		err = maya_check_mmio(m);
+	scoped_guard(spinlock_irqsave, &m->lock) {
+		if (!err && (m->fault || m->removing))
+			err = -EIO;
+		if (!err) {
+			maya_restore_finish(m);
+			m->recoveries++;
+		} else {
+			WRITE_ONCE(m->fault, true);
+			maya_quiesce(m, true);
+			m->suspended = false;
+			retry = !m->removing && !m->mmio_lost;
+		}
+		WRITE_ONCE(m->recovering, false);
+	}
+	mutex_unlock(&m->codec_lock);
+	if (err) {
+		dev_err(dev, "recovery failed: %d; DMA and interrupts disabled\n", err);
+		/* The attempt limit also bounds these retries. */
+		if (retry)
+			schedule_delayed_work(&m->recover_work, HZ);
+		return;
+	}
+	/* Looking the control up could deadlock with a put waiting for us. */
+	if (m->phantom_control)
+		snd_ctl_notify(m->card, SNDRV_CTL_EVENT_MASK_VALUE,
+			       &m->phantom_control->id);
+	dev_info(dev, "recovered: %u Hz, mixer restored, phantom off\n", m->rate);
+}
+
 static int maya_suspend(struct device *dev)
 {
 	struct snd_card *card = dev_get_drvdata(dev);
@@ -2692,7 +2871,9 @@ static int maya_suspend(struct device *dev)
 	mutex_lock(&m->codec_lock);
 	spin_lock_irqsave(&m->lock, flags);
 	if (!m->suspended) {
-		m->suspend_rate = m->rate;
+		/* A failed recovery leaves no programmed rate; keep the last one. */
+		if (m->rate)
+			m->suspend_rate = m->rate;
 		maya_quiesce(m, !pci_channel_offline(m->pci));
 		m->suspended = true;
 		m->suspend_count++;
@@ -2725,26 +2906,23 @@ static int maya_resume(struct device *dev)
 		err = -ENODEV;
 		goto fail;
 	}
-	if (m->fault || m->removing) {
+	if (m->removing) {
 		err = -EIO;
 		goto fail;
 	}
+	/* The full restore below also clears a fault from before suspend. */
+	WRITE_ONCE(m->fault, false);
 	pci_intx(m->pci, 0);
 	pci_clear_master(m->pci);
-	err = maya_restore_after_sleep(m);
+	err = maya_restore_board(m);
 	if (err)
 		goto fail;
 	err = maya_check_mmio(m);
 	if (err)
 		goto fail;
 	spin_lock_irqsave(&m->lock, flags);
-	m->irq_window = jiffies;
-	m->irq_window_handled = 0;
 	m->resume_count++;
-	m->capture.position = 0;
-	m->suspended = false;
-	pci_set_master(m->pci);
-	pci_intx(m->pci, 1);
+	maya_restore_finish(m);
 	spin_unlock_irqrestore(&m->lock, flags);
 	mutex_unlock(&m->codec_lock);
 	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
