@@ -56,6 +56,7 @@ class MixerWorker(QThread):
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.pending = {}
+        self.phantom_restore_pending = False
         self.revision = 0
         self.closing = False
         self.connected = False
@@ -65,9 +66,23 @@ class MixerWorker(QThread):
         with self.lock:
             if self.closing or not self.connected:
                 return
+            if key in ('in12.source', 'phantom.enabled'):
+                self.phantom_restore_pending = False
             self.pending[key] = values
             self.revision += 1
         self.wake.set()
+
+    def restore_phantom(self):
+        with self.lock:
+            if self.closing or not self.connected:
+                return
+            self.phantom_restore_pending = True
+            self.revision += 1
+        self.wake.set()
+
+    def cancel_phantom_restore(self):
+        with self.lock:
+            self.phantom_restore_pending = False
 
     def current_revision(self):
         with self.lock:
@@ -104,7 +119,15 @@ class MixerWorker(QThread):
                     self.backend.write(key, values)
                 if closing:
                     return
-                if changes or time.monotonic() >= next_read:
+                # Keep cancellation and the automatic write ordered even after
+                # the regular queue has been drained.
+                with self.lock:
+                    restore_phantom = (self.phantom_restore_pending and not self.closing
+                                       and revision == self.revision)
+                    if restore_phantom:
+                        self.phantom_restore_pending = False
+                        self.backend.write('phantom.enabled', (1,))
+                if changes or restore_phantom or time.monotonic() >= next_read:
                     values = self.backend.read()
                     with self.lock:
                         fresh = revision == self.revision
@@ -116,6 +139,7 @@ class MixerWorker(QThread):
                 # A disconnect discards requests; reconnect must not replay them.
                 with self.lock:
                     self.pending.clear()
+                    self.phantom_restore_pending = False
                     self.revision += 1
                     self.connected = False
                 self.unavailable.emit(str(exc))
@@ -264,6 +288,8 @@ class PhantomMemory:
             self.settings.sync()
 
     def set_remember(self, on, current):
+        if not on:
+            self.pending = False
         self._store('on', on and current)
         self._store('remember', on)
 
@@ -696,8 +722,7 @@ class MixerWindow(QMainWindow):
         self.phantom_choice = QCheckBox()
         localize(self.phantom_choice, 'setAccessibleName', lambda: translate('Panel', 'Remember +48 V'))
         self.phantom_choice.setChecked(self.phantom_memory.values['remember'])
-        self.phantom_choice.toggled.connect(lambda on: self.phantom_memory.set_remember(
-            on, self.values.get('phantom.enabled') == (1,)))
+        self.phantom_choice.toggled.connect(self.set_remember_phantom)
         preferences.addWidget(self.phantom_choice, 6, 1)
         appearance.body.addLayout(preferences)
         settings_layout.addWidget(appearance)
@@ -867,10 +892,15 @@ class MixerWindow(QMainWindow):
         self.status.style().polish(self.status)
         self.render()
         if self.phantom_memory.take(values):
-            self.write('phantom.enabled', (1,))
+            self.worker.restore_phantom()
         if first_ready:
             # Enabled controls may have different metrics from the loading state.
             QTimer.singleShot(0, self.fit_minimum_size)
+
+    def set_remember_phantom(self, on):
+        if not on:
+            self.worker.cancel_phantom_restore()
+        self.phantom_memory.set_remember(on, self.values.get('phantom.enabled') == (1,))
 
     def failed(self, detail):
         self.ready = False

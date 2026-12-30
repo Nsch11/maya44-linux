@@ -12,6 +12,7 @@ from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QCheckBox, QLabel, QSlider, QSpinBox
 from alsa_backend import DemoBackend, move_stereo, parse_contents, validate
+from card_discovery import MayaDevice
 from maya44e import MixerWindow, apply_style
 from plasma_widgets import ThemeManager
 
@@ -419,6 +420,35 @@ class PanelChecks(unittest.TestCase):
             time.sleep(.1)
             APP.processEvents()
             self.assertEqual(card.writes, [])
+
+    def test_disabling_phantom_memory_cancels_startup_restore(self):
+        for first_snapshot_received in (False, True):
+            with self.subTest(first_snapshot_received=first_snapshot_received), tempfile.TemporaryDirectory() as directory:
+                theme = ThemeManager(APP, persist=True, config_dir=directory)
+                card = FakeCard()
+                card.values['in12.source'] = (1,)
+                for key in ('remember', 'on'):
+                    theme.settings.setValue(f'phantom/{MayaDevice().card_id}/{key}', True)
+                with patch.object(APP, 'maya_theme', theme):
+                    window = MixerWindow(card, demo=True, start_worker=False)
+                try:
+                    self.assertTrue(window.phantom_choice.isChecked())
+                    if first_snapshot_received:
+                        window.worker.connected = True
+                        window.received(0, card.read())
+                    window.phantom_choice.click()
+                    window.worker.start()
+                    wait_for(lambda: window.ready)
+                    # A second snapshot with an unrelated change confirms the queue ran.
+                    window.worker.submit('out12.volume', (188, 188))
+                    wait_for(lambda: window.values['out12.volume'] == (188, 188))
+                    self.assertEqual(card.writes, [('out12.volume', (188, 188))])
+                    self.assertEqual(window.values['phantom.enabled'], (0,))
+                    self.assertFalse(window.phantom_choice.isChecked())
+                finally:
+                    self.dispose(window)
+                    theme.deleteLater()
+                    APP.maya_theme.reload()
 
     def test_digital_controls_visible_on_main_without_settings_or_writes(self):
         w = self.window
