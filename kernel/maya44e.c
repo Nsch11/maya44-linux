@@ -4,10 +4,10 @@
  * observed register transactions and the Windows driver's x86 control flow.
  * No Windows machine code is included or executed.
  *
- * Four S16_LE/S24_3LE/S24_LE/S32_LE channels, two periods of
+ * Four S16_LE/S24_3LE/S24_LE/S32_LE channels, periods of
  * 64/128/256/512/1024 frames (initial 256). Hardware uses 24-bit I2S throughout.
  * Playback: ten rates 8..96 kHz. Capture: five rates 32..96 kHz.
- * Independent two-period rings; both directions share the hardware clock.
+ * Independent DMA rings; both directions share the hardware clock.
  * C0 drives playback periods, 80 drives capture periods. S/PDIF replaces
  * input 1/2 and mirrors either output pair; MIDI is not implemented.
  */
@@ -36,6 +36,7 @@
 #define MAYA_MIN_PERIOD 64
 #define MAYA_DEFAULT_PERIOD 256
 #define MAYA_MAX_PERIOD 1024
+#define MAYA_SHORT_PLAYBACK_BUFFER 512
 #define MAYA_MAX_FRAMES (MAYA_MAX_PERIOD * 2)
 #define MAYA_PAIR_BYTES_MAX (MAYA_MAX_FRAMES * 8)
 #define MAYA_PCM_BYTES_MAX (MAYA_MAX_FRAMES * 16)
@@ -380,6 +381,14 @@ static void maya_fault_work(struct work_struct *work)
 	snd_pcm_stop_xrun(READ_ONCE(stream->substream));
 }
 
+static unsigned int maya_playback_buffer_size(unsigned int period)
+{
+	/* The playback DMA can fetch over 128 frames before the first graph cycle. */
+	if (period == MAYA_MIN_PERIOD)
+		return MAYA_SHORT_PLAYBACK_BUFFER;
+	return period * 2;
+}
+
 /* DMA must already be stopped, or probe must have exclusive ownership with
  * bus mastering disabled. Allocation sizes remain constant; only the active
  * ring changes. Both stereo pairs always use the same period and ring size.
@@ -387,17 +396,19 @@ static void maya_fault_work(struct work_struct *work)
 static void maya_configure_buffer(struct maya *m, unsigned int period)
 {
 	unsigned int pair, half;
+	unsigned int frames = maya_playback_buffer_size(period);
+	unsigned int half_bytes = frames / 2 * 8;
 
 	m->period_frames = period;
-	m->buffer_frames = period * 2;
+	m->buffer_frames = frames;
 	for (pair = 0; pair < 2; ++pair) {
 		struct maya_desc *descriptors = m->table + 0x200 + pair * 0x100;
 
 		for (half = 0; half < 2; ++half) {
 			descriptors[half].address =
-				cpu_to_le32(lower_32_bits(m->ring_dma[pair] + half * period * 8));
+				cpu_to_le32(lower_32_bits(m->ring_dma[pair] + half * half_bytes));
 			descriptors[half].address_high = 0;
-			descriptors[half].bytes = cpu_to_le32(period * 8);
+			descriptors[half].bytes = cpu_to_le32(half_bytes);
 			descriptors[half].reserved = 0;
 		}
 	}
@@ -955,6 +966,10 @@ static int maya_hw_params(struct snd_pcm_substream *s, struct snd_pcm_hw_params 
 	unsigned int direction = s->stream;
 	struct snd_dma_buffer *buffer = &m->dma_buffer[direction];
 
+	if (direction == SNDRV_PCM_STREAM_PLAYBACK &&
+	    params_buffer_size(p) != maya_playback_buffer_size(params_period_size(p)))
+		return -EINVAL;
+
 	guard(mutex)(&m->codec_lock);
 	if (m->reserved_rate[1 - direction] &&
 	    m->reserved_rate[1 - direction] != params_rate(p))
@@ -994,9 +1009,47 @@ static int maya_rate_rule(struct snd_pcm_hw_params *params,
 				   &limit);
 }
 
+static int maya_playback_geometry_rule(struct snd_pcm_hw_params *params,
+				       struct snd_pcm_hw_rule *rule)
+{
+	const struct snd_interval *period_size = hw_param_interval(params, SNDRV_PCM_HW_PARAM_PERIOD_SIZE);
+	const struct snd_interval *periods = hw_param_interval(params, SNDRV_PCM_HW_PARAM_PERIODS);
+	const struct snd_interval *buffer_size = hw_param_interval(params, SNDRV_PCM_HW_PARAM_BUFFER_SIZE);
+	struct snd_interval limit = { .min = UINT_MAX, .integer = 1 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(maya_period_sizes); ++i) {
+		unsigned int period = maya_period_sizes[i];
+		unsigned int buffer = maya_playback_buffer_size(period);
+		unsigned int count = buffer / period;
+		unsigned int value;
+
+		if (!snd_interval_test(period_size, period) ||
+		    !snd_interval_test(periods, count) ||
+		    !snd_interval_test(buffer_size, buffer))
+			continue;
+		if (rule->var == SNDRV_PCM_HW_PARAM_PERIOD_SIZE)
+			value = period;
+		else if (rule->var == SNDRV_PCM_HW_PARAM_PERIODS)
+			value = count;
+		else
+			value = buffer;
+		limit.min = min(limit.min, value);
+		limit.max = max(limit.max, value);
+	}
+	if (!limit.max)
+		return -EINVAL;
+	return snd_interval_refine(hw_param_interval(params, rule->var), &limit);
+}
+
 static int maya_pcm_constraints(struct snd_pcm_substream *s)
 {
+	static const int geometry[] = {
+		SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SNDRV_PCM_HW_PARAM_PERIODS,
+		SNDRV_PCM_HW_PARAM_BUFFER_SIZE,
+	};
 	struct snd_pcm_runtime *r = s->runtime;
+	unsigned int i;
 	int err;
 
 	err = snd_pcm_hw_constraint_mask64(r, SNDRV_PCM_HW_PARAM_ACCESS,
@@ -1015,6 +1068,14 @@ static int maya_pcm_constraints(struct snd_pcm_substream *s)
 	err = snd_pcm_hw_constraint_msbits(r, 0, 32, 24);
 	if (err < 0)
 		return err;
+	if (s->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		for (i = 0; i < ARRAY_SIZE(geometry); ++i) {
+			err = snd_pcm_hw_rule_add(r, 0, geometry[i], maya_playback_geometry_rule,
+						  NULL, geometry[0], geometry[1], geometry[2], -1);
+			if (err < 0)
+				return err;
+		}
+	}
 	return snd_pcm_hw_rule_add(r, 0, SNDRV_PCM_HW_PARAM_RATE, maya_rate_rule,
 				   s, SNDRV_PCM_HW_PARAM_RATE, -1);
 }
@@ -1027,6 +1088,7 @@ static int maya_open(struct snd_pcm_substream *s)
 	if (READ_ONCE(m->fault) || READ_ONCE(m->removing) || READ_ONCE(m->suspended))
 		return -EIO;
 	s->runtime->hw = maya_pcm_hardware;
+	s->runtime->hw.periods_max = MAYA_SHORT_PLAYBACK_BUFFER / MAYA_MIN_PERIOD;
 	if (diagnostic_four_dma) {
 		s->runtime->hw.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
 			SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000;
@@ -1141,7 +1203,7 @@ static int maya_prepare_diagnostic_inputs(struct maya *m)
 			return err;
 	}
 	c->period = m->period_frames;
-	c->frames = m->buffer_frames;
+	c->frames = c->period * 2;
 	WRITE_ONCE(c->position, 0);
 	for (pair = 0; pair < 2; ++pair) {
 		struct maya_desc *d = m->table + pair * 0x100;
@@ -1177,7 +1239,7 @@ static int maya_prepare(struct snd_pcm_substream *s)
 
 	if (s->runtime->format != SNDRV_PCM_FORMAT_S32_LE ||
 	    !maya_valid_period(s->runtime->period_size) ||
-	    s->runtime->buffer_size != s->runtime->period_size * 2 ||
+	    s->runtime->buffer_size != maya_playback_buffer_size(s->runtime->period_size) ||
 	    !maya_find_rate(s->runtime->rate) ||
 	    (diagnostic_four_dma && s->runtime->rate < 32000) ||
 	    (diagnostic_rate && s->runtime->rate != diagnostic_rate))
@@ -2328,8 +2390,11 @@ static void maya_status(struct snd_info_entry *entry, struct snd_info_buffer *bu
 		    m->model->hardware_untested ? "untested" : "partial");
 	snd_iprintf(buffer, "rate_mode=%s\n",
 		    diagnostic_rate ? "fixed-diagnostic" : "pcm-negotiated");
-	snd_iprintf(buffer, "period_frames=%u buffer_frames=%u periods=2\n",
-		    READ_ONCE(m->period_frames), READ_ONCE(m->buffer_frames));
+	snd_iprintf(buffer, "period_frames=%u buffer_frames=%u periods=%u\n",
+		    READ_ONCE(m->period_frames), READ_ONCE(m->buffer_frames),
+		    READ_ONCE(m->period_frames) == MAYA_MIN_PERIOD ?
+		    MAYA_SHORT_PLAYBACK_BUFFER / MAYA_MIN_PERIOD : 2);
+	snd_iprintf(buffer, "playback_64_buffer_frames=%u\n", MAYA_SHORT_PLAYBACK_BUFFER);
 	snd_iprintf(buffer,
 		    "spdif_enabled=%u spdif_sync_losses=%llu spdif_tx_pair=%u spdif_professional=%u spdif_loopback=%u input12_digital=%u rx_status_cached=%#x rx_rate_cached=%u invalid_capture_periods=%llu\n",
 

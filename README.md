@@ -23,8 +23,10 @@ From alpha.5, playback and capture use four-channel `S32_LE` with 24
 significant bits and share a sample clock. Direct ALSA clients can use
 `RW_INTERLEAVED` or `MMAP_COMPLEX`. Use PipeWire or the ALSA `plughw` device
 for sample format conversion. The mixer offers 44.1, 48, 88.2 and 96 kHz and
-period sizes of 64, 128, 256, 512, or 1024 frames. The hardware buffer holds
-two periods. S/PDIF capture is unavailable at 88.2 kHz.
+period sizes of 64, 128, 256, 512, or 1024 frames. With a 64-frame playback
+period, the DMA ring holds 512 frames and the mixer configures 256 frames of
+PipeWire playback headroom. The other playback modes and capture use two
+periods per buffer. S/PDIF capture is unavailable at 88.2 kHz.
 
 The analog-only [MAYA44e RFC v5](https://lore.kernel.org/r/20261120-codex-alsa-maya44e-v5-1-49f3682dfc81@proton.me)
 was submitted to the Linux sound mailing list. It uses the proposed ALSA PCM

@@ -15,6 +15,9 @@ import uuid
 RATES = (0, 44100, 48000, 88200, 96000)
 PERIODS = (64, 128, 256, 512, 1024)
 DEFAULT = {'rate': 0, 'period': 256}
+SHORT_PERIOD = 64
+SHORT_RING_FRAMES = 512
+SHORT_PERIOD_HEADROOM = 256
 PCM_CONTAINER_BITS = {
     'S16_LE': 16, 'S24_3LE': 24, 'S24_LE': 32, 'S32_LE': 32,
     'FLOAT_LE': 32, 'FLOAT64_LE': 64,
@@ -30,7 +33,11 @@ def validate_settings(settings):
     return dict(settings)
 
 
-def playback_settings(settings):
+def playback_settings(settings, *, short_period_ring=False):
+    if short_period_ring and settings['period'] == SHORT_PERIOD:
+        # Leave enough queued audio for the startup DMA prefetch.
+        return {**settings, 'periods': SHORT_RING_FRAMES // SHORT_PERIOD,
+                'irq': True, 'headroom': SHORT_PERIOD_HEADROOM}
     return {**settings, 'periods': 2, 'irq': True}
 
 
@@ -38,7 +45,7 @@ def capture_settings(settings):
     if settings['rate'] in (88200, 96000):
         # PipeWire halves the requested period for timer-driven BATCH capture.
         return {**settings, 'period': settings['period'] * 2, 'periods': 2, 'irq': False}
-    return playback_settings(settings)
+    return {**settings, 'periods': 2, 'irq': True}
 
 
 def graph_settings(settings):
@@ -74,15 +81,18 @@ def effective_settings(settings, default_rate):
 
 
 def alsa_props(settings):
-    return {
+    props = {
         'audio.rate': settings['rate'],
         'api.alsa.period-size': settings['period'],
         'api.alsa.period-num': settings['periods'],
         'api.alsa.disable-tsched': settings['irq'],
     }
+    if settings.get('headroom'):
+        props['api.alsa.headroom'] = settings['headroom']
+    return props
 
 
-def policy(settings, device=None, *, legacy=False, default_rate=0):
+def policy(settings, device=None, *, legacy=False, default_rate=0, short_period_ring=False):
     device = device or select_device()
     matches = ([{'node.name': '~alsa_output.pci-' + device.pci.replace(':', '_') + '.*'},
                 {'node.name': '~alsa_input.pci-' + device.pci.replace(':', '_') + '.*'}]
@@ -90,11 +100,11 @@ def policy(settings, device=None, *, legacy=False, default_rate=0):
                    {'alsa.id': device.card_id, 'node.name': '~alsa_output.*'},
                    {'alsa.id': device.card_id, 'node.name': '~alsa_input.*'}])
     settings = validate_settings(settings)
-    playback = playback_settings(settings)
+    playback = playback_settings(settings, short_period_ring=short_period_ring)
     capture = capture_settings(effective_settings(settings, default_rate))
     capture['rate'] = settings['rate']
     rules = [{
-        'matches': matches,
+        'matches': matches[:1] if playback.get('headroom') else matches,
         'actions': {'update-props': alsa_props(playback)},
     }]
     if capture != playback:
@@ -110,10 +120,13 @@ def node_settings(node):
     for block in node['info']['params'].get('Props', []):
         values = block.get('params', [])
         params.update(zip(values[::2], values[1::2]))
-    return {'rate': int(params['audio.rate']),
-            'period': int(params['api.alsa.period-size']),
-            'periods': int(params['api.alsa.period-num']),
-            'irq': bool(params['api.alsa.disable-tsched'])}
+    settings = {'rate': int(params['audio.rate']),
+                'period': int(params['api.alsa.period-size']),
+                'periods': int(params['api.alsa.period-num']),
+                'irq': bool(params['api.alsa.disable-tsched'])}
+    if headroom := int(params.get('api.alsa.headroom', 0)):
+        settings['headroom'] = headroom
+    return settings
 
 
 def read_hardware(device=None, *, hw=None, status_path=None):
@@ -127,6 +140,7 @@ def read_hardware(device=None, *, hw=None, status_path=None):
     result = {'active': raw.strip() != 'closed', 'rate': int(last[1]),
               'period': int(sizes[1]), 'buffer': int(sizes[2]),
               'format': last[2], 'format_source': 'driver'}
+    result['short_period_ring'] = f'playback_64_buffer_frames={SHORT_RING_FRAMES}' in status.splitlines()
     # This driver fixes both WM8776 DAC interfaces to 24-bit I2S (R10=0x22)
     # and exposes no word-length control. The value describes that driver
     # contract, not a live codec-register readback or 32 valid DMA bits.
@@ -220,8 +234,9 @@ class PlaybackBackend:
         props = content['monitor.alsa.rules'][0]['actions']['update-props']
         settings = validate_settings({'rate': props['audio.rate'],
                                       'period': props['api.alsa.period-size']})
-        if content == policy(settings, self.device) or (
-                not settings['rate'] and content == policy(settings, self.device, default_rate=96000)):
+        defaults = (0, 96000) if not settings['rate'] else (0,)
+        if any(content == policy(settings, self.device, default_rate=rate, short_period_ring=ring)
+               for rate in defaults for ring in (False, True)):
             return settings
         variants = []
         for legacy in (False, True):
@@ -267,7 +282,7 @@ class PlaybackBackend:
             raise RuntimeError(translate("Panel", 'The PipeWire settings file was edited manually'))
         return previous, contents
 
-    def _save(self, settings, graph):
+    def _save(self, settings, graph, *, short_period_ring=False):
         previous, contents = self._saved_graph(for_update=True)
         desired = graph_policy(graph)
         graph_changed = contents != desired
@@ -275,7 +290,8 @@ class PlaybackBackend:
         if graph_changed:
             self._write_config(self.graph_path, desired_text)
         try:
-            self._write_config(self.config_path, config_text(policy(settings, self.device, default_rate=graph['rate'])))
+            self._write_config(self.config_path, config_text(policy(settings, self.device,
+                               default_rate=graph['rate'], short_period_ring=short_period_ring)))
         except Exception as error:
             if graph_changed:
                 try:
@@ -296,6 +312,7 @@ class PlaybackBackend:
         live = node_settings(node)
         capture = node_settings(capture_node) if capture_node is not None else None
         graph, default_rate = self._clock()
+        hardware = self._hardware()
         effective = effective_settings(saved, default_rate)
         desired_graph = graph_settings(effective)
         _, saved_graph = self._saved_graph()
@@ -303,11 +320,12 @@ class PlaybackBackend:
         # Its effective rate is already pinned by the restored graph.
         live_mode = effective_settings(live, default_rate) if not saved['rate'] else live
         capture_mode = effective_settings(capture, default_rate) if not saved['rate'] and capture is not None else capture
-        synchronized = (live_mode == playback_settings(effective) and graph == desired_graph
+        synchronized = (live_mode == playback_settings(effective, short_period_ring=hardware.get('short_period_ring', False))
+                        and graph == desired_graph
                         and saved_graph == graph_policy(desired_graph)
                         and (capture_mode is None or capture_mode == capture_settings(effective)))
         return {'saved': saved, 'live': live, 'capture': capture, 'graph': graph,
-                'default_rate': default_rate, 'synchronized': synchronized, 'hardware': self._hardware(),
+                'default_rate': default_rate, 'synchronized': synchronized, 'hardware': hardware,
                 'serial': node['info']['props']['object.serial']}
 
     def _clock(self):
@@ -331,7 +349,9 @@ class PlaybackBackend:
             raise RuntimeError(translate("Panel", 'PipeWire did not confirm the selected settings'))
 
     def _set(self, node, settings):
-        params = [field for item in alsa_props(settings).items() for field in item]
+        props = alsa_props(settings)
+        props['api.alsa.headroom'] = settings.get('headroom', 0)
+        params = [field for item in props.items() for field in item]
         self._run('pw-cli', 'set-param', str(node['id']), 'Props', json.dumps({'params': params}))
 
     def _pulse(self, kind):
@@ -506,20 +526,21 @@ class PlaybackBackend:
         self._saved_graph(for_update=True)
         before = self.read()  # Validates the existing WirePlumber file as well.
         effective = effective_settings(settings, before['default_rate'])
-        requested = playback_settings(effective)
+        hw = before['hardware']
+        short_period_ring = hw.get('short_period_ring', False)
+        requested = playback_settings(effective, short_period_ring=short_period_ring)
         capture = capture_settings(effective) if before['capture'] is not None else None
         graph = graph_settings(effective)
-        hw = before['hardware']
         changed = (capture != before['capture'] or graph != before['graph']
                    or requested != before['live'] or (hw['active'] and (
-            hw['period'] != requested['period'] or hw['buffer'] != requested['period'] * 2 or
+            hw['period'] != requested['period'] or hw['buffer'] != requested['period'] * requested['periods'] or
             (requested['rate'] and hw['rate'] != requested['rate']))))
         try:
             if changed:
                 self._change(requested, capture, graph)
                 if self._graph() != graph:
                     raise RuntimeError(translate("Panel", 'PipeWire did not confirm the selected settings'))
-            self._save(settings, graph)
+            self._save(settings, graph, short_period_ring=short_period_ring)
         except Exception as error:
             if changed:
                 try:
@@ -538,10 +559,12 @@ class DemoPlaybackBackend:
         self.saved = dict(DEFAULT)
 
     def read(self):
-        return {'saved': dict(self.saved), 'live': {**self.saved, 'periods': 2, 'irq': True},
+        live = playback_settings(self.saved, short_period_ring=True)
+        return {'saved': dict(self.saved), 'live': live,
                 'synchronized': True,
                 'hardware': {'active': True, 'rate': self.saved['rate'] or 48000,
-                             'period': self.saved['period'], 'buffer': self.saved['period'] * 2,
+                             'period': live['period'], 'buffer': live['period'] * live['periods'],
+                             'short_period_ring': True,
                              'format': 'S32_LE', 'format_source': 'demo', 'container_bits': 32,
                              'dac_bits': 24, 'dac_bits_source': 'demo'},
                 'serial': 1}

@@ -138,8 +138,8 @@
         </message>
         <message>
             <location filename="../maya44e.py" line="354" />
-            <source>Size of one period, as in the Windows panel. The full buffer contains two periods</source>
-            <translation>Размер одного периода, как в панели Windows. Полный буфер содержит два периода</translation>
+            <source>Size of one playback period. The full buffer duration is shown below</source>
+            <translation>Размер одного периода воспроизведения. Длительность полного буфера указана ниже</translation>
         </message>
         <message>
             <location filename="../maya44e.py" line="357" />

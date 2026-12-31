@@ -32,6 +32,7 @@ class FakePipeWire(PlaybackBackend):
         self.stream_sink = 400
         self.starts = 1
         self.unstable = False
+        self.short_period_ring = False
 
     def _pulse(self, kind):
         if kind == 'cards':
@@ -63,7 +64,8 @@ class FakePipeWire(PlaybackBackend):
         if self.active and self.actual_mismatch_once and period != 256:
             period = 512
         return {'active': self.active, 'rate': self.live['rate'] or 48000,
-                'period': period, 'buffer': period * self.live['periods'], 'starts': self.starts}
+                'period': period, 'buffer': period * self.live['periods'], 'starts': self.starts,
+                'short_period_ring': self.short_period_ring}
 
     def _run(self, *args):
         if args == ('pw-metadata', '-n', 'settings'):
@@ -114,6 +116,8 @@ class FakePipeWire(PlaybackBackend):
             values = dict(zip(flat[::2], flat[1::2]))
             settings = {'rate': values['audio.rate'], 'period': values['api.alsa.period-size'],
                         'periods': values['api.alsa.period-num'], 'irq': values['api.alsa.disable-tsched']}
+            if values.get('api.alsa.headroom'):
+                settings['headroom'] = values['api.alsa.headroom']
             if args[2] == '34':
                 self.live = settings
             else:
@@ -320,6 +324,7 @@ class PlaybackChecks(unittest.TestCase):
     def test_graph_and_capture_follow_rate_and_period_across_modes(self):
         backend = FakeStereoPipeWire(self.path)
         backend.capture = dict(backend.live)
+        backend.short_period_ring = True
         for rate in (44100, 48000, 88200, 96000, 0):
             for period in (64, 128, 256, 512, 1024):
                 with self.subTest(rate=rate, period=period):
@@ -332,6 +337,29 @@ class PlaybackChecks(unittest.TestCase):
                                                          'period': period * (2 if timer else 1),
                                                          'irq': not timer})
                     self.assertEqual(state['live']['period'], period)
+                    self.assertEqual(state['hardware']['buffer'], 512 if period == 64 else period * 2)
+                    self.assertEqual(state['live'].get('headroom', 0), 256 if period == 64 else 0)
+
+    def test_existing_short_period_policy_upgrades_and_keeps_capture_separate(self):
+        chosen = {'rate': 44100, 'period': 64}
+        backend = FakeStereoPipeWire(self.path)
+        backend._write_config(self.path, json.dumps(policy(chosen)))
+        backend.short_period_ring = True
+        backend.capture = dict(backend.live)
+        self.assertEqual(backend.read()['saved'], chosen)
+
+        updated = backend.apply(chosen)
+        self.assertEqual(updated['hardware']['buffer'], 512)
+        self.assertEqual(updated['capture']['periods'], 2)
+        rules = json.loads(self.path.read_text())['monitor.alsa.rules']
+        self.assertEqual(rules[0]['matches'], [{'alsa.id': DEVICE.card_id, 'node.name': '~alsa_output.*'}])
+        self.assertEqual(rules[0]['actions']['update-props']['api.alsa.headroom'], 256)
+        self.assertNotIn('api.alsa.headroom', rules[1]['actions']['update-props'])
+        self.assertEqual(backend.read()['saved'], chosen)
+
+        backend.short_period_ring = False
+        self.assertEqual(backend.apply(chosen)['hardware']['buffer'], 128)
+        self.assertNotIn('headroom', backend.live)
 
     def test_partial_graph_failure_restores_old_rate_and_routes(self):
         backend = FakeStereoPipeWire(self.path)

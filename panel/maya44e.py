@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
 )
 from plasma_widgets import Card, ContentDialog, Fader, InputPreview, MixDial, MixLines, ThemeManager, asset_icon, divider, label, toolbar_icon, stereo_link, pair_badge
 from alsa_backend import AlsaBackend, DemoBackend, move_stereo, validate
-from playback_backend import PlaybackBackend, DemoPlaybackBackend, PERIODS, RATES, validate_settings
+from playback_backend import PlaybackBackend, DemoPlaybackBackend, PERIODS, RATES, playback_settings, validate_settings
 from level_meter import LevelMeter
 from meter_backend import MeterWorker, PeakReader
 from functools import partial
@@ -440,7 +440,7 @@ class PlaybackBox(Card):
         for period in PERIODS:
             self.period.addItem(translate("Panel", '{period} samples').format(period=period), period)
         self.period.setCurrentIndex(self.period.findData(256))
-        localize(self.period, 'setToolTip', lambda: translate('Panel', 'Size of one period, as in the Windows panel. The full buffer contains two periods'))
+        localize(self.period, 'setToolTip', lambda: translate('Panel', 'Size of one playback period. The full buffer duration is shown below'))
         row.addWidget(self.period)
         row.addStretch()
         self.apply_button = localize(QPushButton(''), 'setText', lambda: translate('Panel', 'Apply'))
@@ -500,10 +500,13 @@ class PlaybackBox(Card):
     def changed(self):
         rate = self.rate.currentData() or (self.state.get('default_rate', 48000) if self.state else 48000)
         period = self.period.currentData()
-        localize(self.delay, 'setText', lambda period=period, rate=rate:
+        short_period_ring = self.state and self.state['hardware'].get('short_period_ring', False)
+        settings = playback_settings({'rate': rate, 'period': period}, short_period_ring=short_period_ring)
+        buffer = period * settings['periods']
+        localize(self.delay, 'setText', lambda period=period, rate=rate, buffer=buffer:
                  translate('Panel', 'At {rate} kHz: period {period_ms} ms · full buffer {buffer_ms} ms').format(
                      rate=number(rate / 1000), period_ms=number(1000 * period / rate, 2),
-                     buffer_ms=number(2000 * period / rate, 2)))
+                     buffer_ms=number(1000 * buffer / rate, 2)))
         self.refresh_enabled()
 
     def refresh_enabled(self):
